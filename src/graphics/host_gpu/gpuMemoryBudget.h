@@ -139,8 +139,10 @@ inline constexpr uint64_t kDsReclaimBytes = 256 * MiB;
                                                 std::optional<uint64_t> available) {
     return budget != 0 && live >= budget && available && *available < kDsLowRam;
 }
+// An image that the last frames used comes back in the next one. Dropping it does not lower the peak
+// and uploads the working set again every frame (0.3 FPS on a 12 GB device).
 [[nodiscard]] constexpr uint64_t DsSampledIdleAge(uint64_t available) {
-    return available < 768 * MiB ? 1 : available < 1024 * MiB ? 3 : 8;
+    return available < 768 * MiB ? 4 : available < 1024 * MiB ? 6 : 8;
 }
 [[nodiscard]] constexpr bool ShouldPreemptDsImageAllocation(
     uint64_t live, uint64_t budget, std::optional<uint64_t> available,

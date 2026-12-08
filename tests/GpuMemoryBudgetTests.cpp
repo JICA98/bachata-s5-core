@@ -247,7 +247,7 @@ int main() {
   TestGtPreallocationReclaim();
   TestWolverinePreallocation();
   TestDsSampledPressureReplay();
-  Check(DsSampledIdleAge(555 * MiB) == 1 && DsSampledIdleAge(963 * MiB) == 3 &&
+  Check(DsSampledIdleAge(555 * MiB) == 4 && DsSampledIdleAge(963 * MiB) == 6 &&
         DsSampledIdleAge(1375 * MiB) == 8, "DS retain hot textures outside emergency");
   Check(!ShouldPreemptDsImageAllocation(6000 * MiB, 4608 * MiB, 1375 * MiB,
         5800 * MiB, 3), "DS moderate pressure avoid repeated retirement");
