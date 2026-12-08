@@ -248,9 +248,18 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 		range->layer_count = 1;
 	}
 
+	const uint32_t layers = HostLayers();
+	const uint32_t levels = HostLevels();
+	if (range && !HasWholeMemory()) {
+		const auto end     = std::max(range->base_level + range->level_count, m_host_level + 1);
+		range->base_level  = std::max(range->base_level, m_host_level) - m_host_level;
+		range->level_count = end - m_host_level - range->base_level;
+		range->base_layer  = std::min(range->base_layer, layers - 1);
+		range->layer_count = std::min(range->layer_count, layers - range->base_layer);
+	}
 	const bool partial =
-	    range && (range->base_level != 0 || range->level_count != info.resources.levels ||
-	              range->base_layer != 0 || range->layer_count != info.resources.layers);
+	    range && (range->base_level != 0 || range->level_count != levels ||
+	              range->base_layer != 0 || range->layer_count != layers);
 	const bool has_subresource_states = !subresource_states.empty();
 	const bool astro_scope = AstroImageSyncEnabled();
 	constexpr auto attachment_writes = vk::AccessFlagBits2::eColorAttachmentWrite |
@@ -260,16 +269,16 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 	Barriers barriers;
 	if (partial || has_subresource_states) {
 		if (!has_subresource_states) {
-			subresource_states.resize(info.resources.levels * info.resources.layers, state);
+			subresource_states.resize(levels * layers, state);
 		}
 
 		const uint32_t base_level  = partial ? range->base_level : 0;
-		const uint32_t level_count = partial ? range->level_count : info.resources.levels;
+		const uint32_t level_count = partial ? range->level_count : levels;
 		const uint32_t base_layer  = partial ? range->base_layer : 0;
-		const uint32_t layer_count = partial ? range->layer_count : info.resources.layers;
+		const uint32_t layer_count = partial ? range->layer_count : layers;
 		for (uint32_t level = base_level; level < base_level + level_count; level++) {
 			for (uint32_t layer = base_layer; layer < base_layer + layer_count; layer++) {
-				const auto index = level * info.resources.layers + layer;
+				const auto index = level * layers + layer;
 				EXIT_IF(index >= subresource_states.size());
 				auto& subresource_state = subresource_states[index];
 
@@ -991,8 +1000,8 @@ bool Image::CreateBacking(vk::Extent3D extent, VulkanImage& out) {
 	create.flags         = ImageCreateFlags(m_graphics, info, create.usage);
 	create.imageType     = HostImageType(info.type);
 	create.extent        = extent;
-	create.mipLevels     = info.resources.levels;
-	create.arrayLayers   = info.IsVolume() ? 1u : info.resources.layers;
+	create.mipLevels     = HostLevels();
+	create.arrayLayers   = info.IsVolume() ? 1u : HostLayers();
 	create.format        = info.pixel_format;
 	create.tiling        = vk::ImageTiling::eOptimal;
 	create.initialLayout = vk::ImageLayout::eUndefined;
@@ -1044,10 +1053,11 @@ bool Image::CreateBacking(vk::Extent3D extent, VulkanImage& out) {
 }
 
 Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageInfo& image_info,
-             bool scaled_hint)
+             bool scaled_hint, uint32_t host_level, uint32_t host_layers)
     : info(image_info),
       stencil_subresources {0, image_info.resources.levels, 0, image_info.resources.layers},
-      m_graphics(graphics), m_scheduler(scheduler) {
+      m_graphics(graphics), m_scheduler(scheduler), m_host_level(host_level),
+      m_host_layers(host_layers) {
 	KYTY_PROFILER_FUNCTION();
 	ImageOps::Validate(info);
 	m_cpu_dirty =
@@ -1091,7 +1101,7 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
 	gt_large_depth_half &= scalable;
 	gt_hdr_half &= scalable;
 	const bool want_scaled = scaled_hint && scalable;
-	const auto extent = want_scaled ? RenderScale::ScaleExtent(info.extent, scale) : info.extent;
+	const auto extent = want_scaled ? RenderScale::ScaleExtent(info.extent, scale) : HostExtent();
 	// For the GT large-depth experiment, a real reduced backing is the
 	// evidence that the effect-residency test is active. Diagnostic counters
 	// are bounded so normal rendering is not flooded with logs.
@@ -1285,6 +1295,30 @@ void Image::SetScaled(bool want_scaled, bool preserve) {
 	}
 	SwapBackings();
 	scaled = want_scaled;
+}
+
+vk::Extent3D Image::HostExtent() const {
+	return m_host_level == 0 ? info.extent
+	                         : vk::Extent3D {std::max(info.extent.width >> m_host_level, 1u),
+	                                         std::max(info.extent.height >> m_host_level, 1u),
+	                                         info.extent.depth};
+}
+
+bool Image::SetHostPart(uint32_t first_level, uint32_t layers) {
+	EXIT_IF(scalable || first_level >= info.resources.levels || layers > info.resources.layers ||
+	        m_alternate_backing.image != nullptr || !m_scheduler.Active());
+	const auto previous_level  = std::exchange(m_host_level, first_level);
+	const auto previous_layers = std::exchange(m_host_layers, layers);
+	if (!CreateBacking(HostExtent(), m_alternate_backing)) {
+		m_host_level  = previous_level;
+		m_host_layers = previous_layers;
+		return false;
+	}
+	SwapBackings();
+	(void)ReleaseInactiveBacking();
+	layer_hashes.clear();
+	binding.needs_rebind |= binding.is_bound || binding.is_target;
+	return true;
 }
 
 uint64_t Image::HashGuestEdges() const {

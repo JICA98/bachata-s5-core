@@ -21,9 +21,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstring>
 #include <limits>
+#include <fmt/format.h>
 
 namespace Libs::Graphics {
 
@@ -206,6 +208,46 @@ TileManager::Tiling TileManager::Prepare(bool tile, uint64_t tiled_capacity,
 	return {offset, params.num_texels, params_size, static_cast<uint16_t>(slot)};
 }
 
+std::vector<TileManager::Part> TileManager::PrepareParts(bool tile, uint64_t source_offset,
+                                                         uint64_t source_capacity,
+                                                         uint64_t target_offset,
+                                                         uint64_t target_capacity,
+                                                         const ImageInfo& info, uint32_t levels) {
+	const auto&    limits = m_graphics.GetPhysicalDeviceProperties().limits;
+	const uint64_t alignment = std::max<uint64_t>(limits.minStorageBufferOffsetAlignment, 4);
+	const auto     fits      = [&](uint64_t offset, uint64_t size) {
+		return Common::AlignUp(offset % alignment + size, 4) <= limits.maxStorageBufferRange;
+	};
+	if (fits(source_offset, source_capacity) && fits(target_offset, target_capacity)) {
+		const auto tiling = Prepare(tile, tile ? target_capacity : source_capacity,
+		                            tile ? source_capacity : target_capacity, info, levels,
+		                            source_offset % alignment, target_offset % alignment);
+		return {{tiling, source_offset, source_capacity, target_offset, target_capacity}};
+	}
+	const auto images = info.TransferParts(levels != 0 ? levels : info.resources.levels,
+	                                       limits.maxStorageBufferRange - alignment);
+	EXIT_NOT_IMPLEMENTED(images.empty());
+	static std::atomic<uint32_t> logged = 0;
+	if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "TileManager: {} {}x{}x{} image of {} MiB in {} parts (format {}, levels {}, layers {})\n",
+		    tile ? "tiling" : "detiling", info.extent.width, info.extent.height, info.extent.depth,
+		    info.data.size >> 20u, images.size(), static_cast<uint32_t>(info.guest_format),
+		    info.resources.levels, info.resources.layers));
+	}
+	std::vector<Part> parts;
+	parts.reserve(images.size());
+	for (const auto& image: images) {
+		const auto source = source_offset + (tile ? image.linear_offset : image.tiled_offset);
+		const auto target = target_offset + (tile ? image.tiled_offset : image.linear_offset);
+		parts.push_back({Prepare(tile, image.tiled_size, image.linear_size, image.image, 1,
+		                         source % alignment, target % alignment),
+		                 source, tile ? image.linear_size : image.tiled_size, target,
+		                 tile ? image.tiled_size : image.linear_size});
+	}
+	return parts;
+}
+
 vk::Pipeline TileManager::GetPipeline(uint32_t slot) {
 	EXIT_IF(slot >= m_pipelines.size());
 	if (m_pipelines[slot] != nullptr) {
@@ -246,19 +288,9 @@ vk::Pipeline TileManager::CreatePipeline(std::span<const uint32_t>     code,
 
 void TileManager::Record(vk::Buffer source, uint64_t source_offset, uint64_t source_capacity,
                          vk::Buffer target, uint64_t target_offset, uint64_t target_capacity,
-                         const Tiling& tiling, bool clear_target) {
-	const auto&    limits = m_graphics.GetPhysicalDeviceProperties().limits;
-	const uint64_t descriptor_alignment =
-	    std::max<uint64_t>(limits.minStorageBufferOffsetAlignment, 4);
-	const uint64_t source_descriptor_offset = Common::AlignDown(source_offset, descriptor_alignment);
-	const uint64_t target_descriptor_offset = Common::AlignDown(target_offset, descriptor_alignment);
-	const uint64_t source_base              = source_offset - source_descriptor_offset;
-	const uint64_t target_base              = target_offset - target_descriptor_offset;
-	const uint64_t source_range             = Common::AlignUp(source_base + source_capacity, 4);
-	const uint64_t target_range             = Common::AlignUp(target_base + target_capacity, 4);
-	EXIT_NOT_IMPLEMENTED(source_range > limits.maxStorageBufferRange ||
-	                     target_range > limits.maxStorageBufferRange || target_offset % 4 != 0 ||
-	                     target_capacity % 4 != 0);
+                         std::span<const Part> parts, bool clear_target) {
+	const auto& limits = m_graphics.GetPhysicalDeviceProperties().limits;
+	EXIT_NOT_IMPLEMENTED(target_offset % 4 != 0 || target_capacity % 4 != 0);
 
 	m_scheduler.EndRendering(PassEnd::ImageCopy);
 	auto                    command = m_scheduler.Current().Handle();
@@ -281,8 +313,8 @@ void TileManager::Record(vk::Buffer source, uint64_t source_offset, uint64_t sou
 	barriers[2].srcAccessMask = vk::AccessFlagBits::eHostWrite;
 	barriers[2].dstAccessMask = vk::AccessFlagBits::eUniformRead;
 	barriers[2].buffer        = m_stream_buffer.Handle();
-	barriers[2].offset        = tiling.params_offset;
-	barriers[2].size          = tiling.params_size;
+	barriers[2].offset        = parts.size() == 1 ? parts[0].tiling.params_offset : 0;
+	barriers[2].size = parts.size() == 1 ? parts[0].tiling.params_size : VK_WHOLE_SIZE;
 	command.pipelineBarrier(
 	    vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
 	    vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer, {}, 0,
@@ -297,28 +329,33 @@ void TileManager::Record(vk::Buffer source, uint64_t source_offset, uint64_t sou
 		                        &barriers[1], 0, nullptr);
 	}
 
-	const vk::DescriptorBufferInfo source_info {source, source_descriptor_offset, source_range};
-	const vk::DescriptorBufferInfo target_info {target, target_descriptor_offset, target_range};
-	const vk::DescriptorBufferInfo params_info {m_stream_buffer.Handle(), tiling.params_offset,
-	                                            tiling.params_size};
-	const vk::DescriptorBufferInfo infos[] {source_info, target_info, params_info};
-	std::array<vk::WriteDescriptorSet, 3> writes {};
-	for (uint32_t index = 0; index < writes.size(); index++) {
-		writes[index].dstBinding      = index;
-		writes[index].descriptorCount = 1;
-		writes[index].descriptorType =
-		    index == 2 ? vk::DescriptorType::eUniformBuffer : vk::DescriptorType::eStorageBuffer;
-		writes[index].pBufferInfo = &infos[index];
+	// Parts write different texels, so they need no barriers in between.
+	for (const auto& part: parts) {
+		const auto& tiling = part.tiling;
+		const vk::DescriptorBufferInfo params_info {m_stream_buffer.Handle(), tiling.params_offset,
+		                                            tiling.params_size};
+		const vk::DescriptorBufferInfo infos[] {
+		    BindStorage({source, part.source_offset, part.source_size}, part.source_size).info,
+		    BindStorage({target, part.target_offset, part.target_size}, part.target_size).info,
+		    params_info};
+		std::array<vk::WriteDescriptorSet, 3> writes {};
+		for (uint32_t index = 0; index < writes.size(); index++) {
+			writes[index].dstBinding      = index;
+			writes[index].descriptorCount = 1;
+			writes[index].descriptorType  = index == 2 ? vk::DescriptorType::eUniformBuffer
+			                                           : vk::DescriptorType::eStorageBuffer;
+			writes[index].pBufferInfo = &infos[index];
+		}
+		command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pipeline_layout, 0,
+		                             static_cast<uint32_t>(writes.size()), writes.data());
+		command.bindPipeline(vk::PipelineBindPoint::eCompute, GetPipeline(tiling.pipeline_slot));
+		const uint64_t groups   = (uint64_t {tiling.num_texels} + 63u) / 64u;
+		const uint32_t groups_y = static_cast<uint32_t>(
+		    (groups + limits.maxComputeWorkGroupCount[0] - 1u) / limits.maxComputeWorkGroupCount[0]);
+		const uint32_t groups_x = static_cast<uint32_t>((groups + groups_y - 1u) / groups_y);
+		EXIT_NOT_IMPLEMENTED(groups_y > limits.maxComputeWorkGroupCount[1]);
+		command.dispatch(groups_x, groups_y, 1);
 	}
-	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pipeline_layout, 0,
-	                             static_cast<uint32_t>(writes.size()), writes.data());
-	command.bindPipeline(vk::PipelineBindPoint::eCompute, GetPipeline(tiling.pipeline_slot));
-	const uint64_t groups   = (uint64_t {tiling.num_texels} + 63u) / 64u;
-	const uint32_t groups_y = static_cast<uint32_t>(
-	    (groups + limits.maxComputeWorkGroupCount[0] - 1u) / limits.maxComputeWorkGroupCount[0]);
-	const uint32_t groups_x = static_cast<uint32_t>((groups + groups_y - 1u) / groups_y);
-	EXIT_NOT_IMPLEMENTED(groups_y > limits.maxComputeWorkGroupCount[1]);
-	command.dispatch(groups_x, groups_y, 1);
 
 	barriers[1].srcAccessMask = vk::AccessFlagBits::eShaderWrite;
 	barriers[1].dstAccessMask = vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eMemoryRead;
@@ -335,54 +372,51 @@ TileManager::Result TileManager::Detile(vk::Buffer tiled, uint64_t tiled_offset,
 		           ? source
 		           : TransformColor(source, info.GetColorTransform(), true);
 	}
-	const auto&    limits = m_graphics.GetPhysicalDeviceProperties().limits;
-	const uint64_t descriptor_alignment =
-	    std::max<uint64_t>(limits.minStorageBufferOffsetAlignment, 4);
-	const uint64_t source_base     = tiled_offset & (descriptor_alignment - 1);
-	const auto     linear_capacity = info.LinearSize();
-	const auto tiling  = Prepare(false, info.data.size, linear_capacity, info, 0, source_base, 0);
+	const auto linear_capacity = info.LinearSize();
+	const auto parts =
+	    PrepareParts(false, tiled_offset, info.data.size, 0, linear_capacity, info, 0);
 	auto scratch = GetScratchBuffer(linear_capacity, tiled);
-	Record(tiled, tiled_offset, info.data.size, scratch.buffer, 0, scratch.size, tiling, true);
+	Record(tiled, tiled_offset, info.data.size, scratch.buffer, 0, scratch.size, parts, true);
 	return {scratch.buffer, 0, linear_capacity};
 }
 
 void TileManager::Tile(vk::Buffer linear, uint64_t linear_offset, uint64_t linear_capacity,
                        vk::Buffer tiled, uint64_t tiled_offset, uint64_t tiled_capacity,
                        const ImageInfo& info, uint32_t levels) {
-	const auto&    limits = m_graphics.GetPhysicalDeviceProperties().limits;
-	const uint64_t descriptor_alignment =
-	    std::max<uint64_t>(limits.minStorageBufferOffsetAlignment, 4);
-	const uint64_t source_base = linear_offset & (descriptor_alignment - 1);
-	const uint64_t target_base = tiled_offset & (descriptor_alignment - 1);
-	const auto     tiling =
-	    Prepare(true, tiled_capacity, linear_capacity, info, levels, source_base, target_base);
-	Record(linear, linear_offset, linear_capacity, tiled, tiled_offset, tiled_capacity, tiling,
-	       false);
+	const auto parts = PrepareParts(true, linear_offset, linear_capacity, tiled_offset,
+	                                tiled_capacity, info, levels);
+	Record(linear, linear_offset, linear_capacity, tiled, tiled_offset, tiled_capacity, parts, false);
 }
 
 void TileManager::TileImage(Image& image, std::span<const vk::BufferImageCopy> regions,
                             vk::Buffer tiled, uint64_t tiled_offset, uint64_t tiled_capacity,
                             uint32_t levels, const ImageInfo* window) {
 	EXIT_IF(regions.empty());
-	const auto&    info   = window ? *window : image.info;
-	const auto&    limits = m_graphics.GetPhysicalDeviceProperties().limits;
-	const uint64_t descriptor_alignment =
-	    std::max<uint64_t>(limits.minStorageBufferOffsetAlignment, 4);
-	const uint64_t target_base     = tiled_offset & (descriptor_alignment - 1);
-	const auto     linear_capacity = info.LinearSize(levels);
+	const auto& info            = window ? *window : image.info;
+	const auto  linear_capacity = info.LinearSize(levels);
 	// Reserve stream parameters before recording the image download.
-	const auto tiling =
-	    Prepare(true, tiled_capacity, linear_capacity, info, levels, 0, target_base);
+	const auto parts =
+	    PrepareParts(true, 0, linear_capacity, tiled_offset, tiled_capacity, info, levels);
 	auto linear = GetScratchBuffer(linear_capacity, tiled);
 	image.Download(regions, linear.buffer, 0, linear.size);
-	Record(linear.buffer, 0, linear_capacity, tiled, tiled_offset, tiled_capacity, tiling, false);
+	Record(linear.buffer, 0, linear_capacity, tiled, tiled_offset, tiled_capacity, parts, false);
 }
 
 TileManager::Result TileManager::GetScratchBuffer(uint64_t size, vk::Buffer input) {
 	EXIT_IF(size == 0);
 	size = Common::AlignUp(size, 4);
-	auto& buffer = m_scratch[m_scratch[0] && m_scratch[0]->Handle() == input ? 1 : 0];
-	if (!buffer || buffer->Size() < size) {
+	auto& [buffer, needed_tick] =
+	    m_scratch[m_scratch[0].buffer && m_scratch[0].buffer->Handle() == input ? 1 : 0];
+	const auto tick = m_scheduler.CurrentTick();
+	// A few large images, often only while a game loads, must not hold their memory for good.
+	constexpr uint64_t LargeSize = 32ull << 20u, IdleTicks = 512;
+	const bool         idle      = buffer && buffer->Size() > LargeSize && size < buffer->Size() / 4 &&
+	                  tick > needed_tick + IdleTicks;
+	if (buffer && size >= buffer->Size() / 4) {
+		needed_tick = tick;
+	}
+	if (!buffer || buffer->Size() < size || idle) {
+		needed_tick = tick;
 		if (buffer) {
 			m_scheduler.DeferOperation([old = std::move(buffer)]() mutable { old.reset(); });
 		}

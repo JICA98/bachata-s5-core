@@ -169,6 +169,156 @@ bool ImageInfo::ReadbackChunk(uint32_t level, uint32_t layer, uint32_t row, uint
 	return true;
 }
 
+std::vector<ImageTransferPart> ImageInfo::TransferParts(uint32_t levels, uint64_t limit) const {
+	const auto& block = tiling.block;
+	EXIT_IF(!IsTiled() || samples != 1 || levels == 0 || levels > resources.levels ||
+	        block.block_width == 0 || block.block_height == 0 || block.block_depth == 0 ||
+	        tiling.texel_width == 0 || tiling.texel_height == 0);
+	std::vector<ImageTransferPart> parts;
+	for (uint32_t level = 0; level < levels; level++) {
+		const auto& mip    = mip_layout[level];
+		const auto  active = MipExtent(level);
+		const auto  height = (active.height + tiling.texel_height - 1u) / tiling.texel_height;
+		const bool  tail   = level >= first_tail_level;
+
+		const uint64_t linear_row   = uint64_t {mip.linear_pitch} * bytes_per_block;
+		const uint64_t linear_slice = linear_slice_stride != 0 ? linear_slice_stride : mip.linear_size;
+		const uint64_t tiled_plane  = IsVolume() ? mip.size : mip.size / active.depth;
+		const uint64_t tiled_row =
+		    (uint64_t {mip.pitch} + block.block_width - 1u) / block.block_width * block.block_size;
+		const auto linear_size = [&](uint32_t slices, uint32_t rows) {
+			return uint64_t {slices - 1u} * linear_slice + uint64_t {rows} * linear_row;
+		};
+
+		// As many layers as fit, or else some rows of blocks of one layer of blocks.
+		uint32_t slices = 0;
+		for (uint32_t next = block.block_depth;; next += block.block_depth) {
+			const auto count = std::min(next, active.depth);
+			const auto tiled =
+			    uint64_t {(count - 1u) / block.block_depth} * tiled_slice_stride + tiled_plane;
+			if (tiled > limit || linear_size(count, height) > limit) {
+				break;
+			}
+			slices = count;
+			if (count == active.depth) {
+				break;
+			}
+		}
+		uint32_t rows = height;
+		if (slices == 0) {
+			slices = std::min(block.block_depth, active.depth);
+			const auto other_slices = uint64_t {slices - 1u} * linear_slice;
+			if (tail || tiled_row == 0 || linear_row == 0 || other_slices >= limit) {
+				return {};
+			}
+			const auto block_rows = std::min(limit / tiled_row, (limit - other_slices) / linear_row /
+			                                                        block.block_height);
+			if (block_rows == 0) {
+				return {};
+			}
+			rows = static_cast<uint32_t>(std::min<uint64_t>(block_rows * block.block_height, height));
+		}
+
+		for (uint32_t z = 0; z < active.depth; z += slices) {
+			const auto part_slices = std::min(slices, active.depth - z);
+			const auto planes      = (part_slices - 1u) / block.block_depth;
+			for (uint32_t y = 0; y < height; y += rows) {
+				const auto part_rows  = std::min(rows, height - y);
+				const auto row_offset = uint64_t {y / block.block_height} * tiled_row;
+				const auto plane_size =
+				    part_rows == height
+				        ? tiled_plane
+				        : (uint64_t {part_rows} + block.block_height - 1u) / block.block_height * tiled_row;
+
+				ImageTransferPart part;
+				part.tiled_offset  = mip.offset + z / block.block_depth * tiled_slice_stride + row_offset;
+				part.tiled_size    = planes * tiled_slice_stride + plane_size;
+				part.linear_offset = mip.linear_offset + z * linear_slice + y * linear_row;
+				part.linear_size   = linear_size(part_slices, part_rows);
+
+				auto& image     = part.image;
+				image           = *this;
+				image.data      = {data.address + part.tiled_offset, part.tiled_size};
+				image.resources = {1, IsVolume() ? 1u : part_slices};
+				image.extent    = vk::Extent3D {
+				    active.width,
+				    std::min(part_rows * tiling.texel_height, active.height - y * tiling.texel_height),
+				    IsVolume() ? part_slices : 1u};
+				image.first_tail_level    = tail ? 0 : 16;
+				image.linear_slice_stride = linear_slice;
+				image.mip_layout          = {};
+				auto& layout              = image.mip_layout[0];
+				layout                    = mip;
+				layout.offset = layout.linear_offset = 0;
+				layout.size        = IsVolume() ? plane_size : plane_size * part_slices;
+				layout.linear_size = part_rows * linear_row;
+				// The swizzle depends on the position in the whole image.
+				layout.tail_y += y;
+				layout.surface_z += z;
+				parts.push_back(part);
+			}
+		}
+	}
+	return parts;
+}
+
+std::optional<ImageInfo> ImageInfo::Layers(uint32_t first, uint32_t count) const {
+	if (!IsTiled() || IsVolume() || samples != 1 || tiling.block.block_depth != 1 || count == 0 ||
+	    first >= resources.layers || count > resources.layers - first || tiled_slice_stride == 0 ||
+	    data.size != tiled_slice_stride * resources.layers) {
+		return std::nullopt;
+	}
+	auto part             = *this;
+	part.data             = {data.address + first * tiled_slice_stride, count * tiled_slice_stride};
+	part.resources.layers = count;
+	uint64_t linear_offset = 0;
+	for (uint32_t level = 0; level < resources.levels; level++) {
+		auto& mip = part.mip_layout[level];
+		mip.size  = mip.size / resources.layers * count;
+		// The swizzle depends on the layer in the whole image.
+		mip.surface_z += first;
+		if (linear_slice_stride == 0) {
+			// The linear data holds one level of all layers after the other.
+			mip.linear_offset =
+			    Common::AlignUp<uint64_t>(linear_offset, std::max(bytes_per_block, 4u));
+			linear_offset = mip.linear_offset + mip.linear_size * count;
+		}
+	}
+	return part;
+}
+
+std::optional<ImageInfo> ImageInfo::LevelsFrom(uint32_t first) const {
+	if (!IsTiled() || IsVolume() || samples != 1 || tiling.block.block_depth != 1 ||
+	    first >= resources.levels || tiled_slice_stride == 0 || linear_slice_stride != 0) {
+		return std::nullopt;
+	}
+	auto part             = *this;
+	part.resources.levels = resources.levels - first;
+	part.extent = vk::Extent3D {std::max(extent.width >> first, 1u), std::max(extent.height >> first, 1u),
+	                            extent.depth};
+	part.pitch            = std::max(pitch >> first, 1u);
+	part.first_tail_level = first_tail_level < resources.levels
+	                            ? first_tail_level - std::min(first_tail_level, first)
+	                            : first_tail_level;
+	part.mip_layout       = {};
+	uint64_t linear_offset = 0;
+	uint64_t layer_size    = 0;
+	for (uint32_t level = 0; level < part.resources.levels; level++) {
+		auto& mip         = part.mip_layout[level];
+		mip               = mip_layout[first + level];
+		mip.linear_offset = Common::AlignUp<uint64_t>(linear_offset, std::max(bytes_per_block, 4u));
+		linear_offset     = mip.linear_offset + mip.linear_size * resources.layers;
+		layer_size        = std::max(layer_size, mip.offset + mip.size / resources.layers);
+	}
+	// The small levels are in front of the large ones.
+	const auto size = (resources.layers - 1u) * tiled_slice_stride + layer_size;
+	if (size > data.size) {
+		return std::nullopt;
+	}
+	part.data.size = size;
+	return part;
+}
+
 void ImageInfo::UpdateSize() {
 	EXIT_IF(guest_format == Prospero::BufferFormat::kInvalid || extent.width == 0 ||
 	        extent.height == 0 || extent.depth == 0 || resources.levels == 0 ||

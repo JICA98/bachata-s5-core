@@ -56,6 +56,7 @@
 #include <tuple>
 #include <unordered_map>
 #include <utility>
+#include <xxhash.h>
 #include <vulkan/vulkan_format_traits.hpp>
 #include <nlohmann/json.hpp>
 
@@ -308,7 +309,31 @@ TextureCache::BindingType TextureCache::UploadBinding(const Image& image) {
 	return image.usage.storage ? BindingType::Storage : BindingType::Texture;
 }
 
-ImageId TextureCache::InsertImage(const ImageInfo& info, ImageId keep, bool scaled) {
+// Arrays that get memory only for the layers with data (Image::HostLayers). A shader can only read
+// compressed textures, so all their data comes from the guest's memory.
+static constexpr uint64_t kLargeArray = 16ull << 20u;
+
+static bool PartialArray(const ImageInfo& info) {
+	return info.IsBlock() && info.type == Prospero::ImageType::kColor2D && info.samples == 1 &&
+	       info.resources.layers >= 16 && info.data.size >= kLargeArray &&
+	       info.metadata.compression == VideoOutCompression::Uncompressed &&
+	       info.Layers(0, 1).has_value();
+}
+
+// How many layers at the end of such an array stay empty: one, or a whole cube.
+static uint32_t EmptyLayers(const ImageInfo& info) {
+	return info.extent.width == info.extent.height && info.resources.layers % 6 == 0 ? 6 : 1;
+}
+
+// Textures that get memory only for the levels the guest uses (Image::HostLevel).
+static bool PartialLevels(const ImageInfo& info) {
+	return info.IsBlock() && info.type == Prospero::ImageType::kColor2D && info.resources.levels > 1 &&
+	       info.metadata.compression == VideoOutCompression::Uncompressed && !PartialArray(info) &&
+	       info.LevelsFrom(0).has_value();
+}
+
+ImageId TextureCache::InsertImage(const ImageInfo& info, ImageId keep, bool scaled,
+                                  uint32_t first_level) {
 	PreflightDsSampled(keep, info.data.size);
 	// Android's low-memory killer can terminate PPSA24156 before Vulkan ever
 	// returns VK_ERROR_OUT_OF_DEVICE_MEMORY. In both observed LOW_MEMORY exits,
@@ -392,7 +417,14 @@ ImageId TextureCache::InsertImage(const ImageInfo& info, ImageId keep, bool scal
 			}
 		}
 	}
-	auto id = m_slot_images.insert(m_graphics, m_scheduler, info, scaled);
+	if (!PartialLevels(info)) {
+		first_level = 0;
+	}
+	const auto insert = [&] {
+		return m_slot_images.insert(m_graphics, m_scheduler, info, scaled, first_level,
+		                            PartialArray(info) ? EmptyLayers(info) : 0u);
+	};
+	auto id = insert();
 	for (int attempt = 0; m_slot_images[id].allocation_failed; attempt++) {
 		// A failed allocation must report the exact requested image, not just
 		// "out of device memory". Wolverine's previous fatal followed an
@@ -429,7 +461,7 @@ ImageId TextureCache::InsertImage(const ImageInfo& info, ImageId keep, bool scal
 					    before / GpuBudget::MiB, after / GpuBudget::MiB,
 					    (before - after) / GpuBudget::MiB));
 				}
-				id = m_slot_images.insert(m_graphics, m_scheduler, info, scaled);
+				id = insert();
 				continue;
 			}
 			// Each scaled image can retain another Vulkan allocation for the
@@ -461,7 +493,7 @@ ImageId TextureCache::InsertImage(const ImageInfo& info, ImageId keep, bool scal
 				    after > after_trim ? (after - after_trim) / GpuBudget::MiB : 0,
 				    after_trim / GpuBudget::MiB));
 				if (after_trim < after) {
-					id = m_slot_images.insert(m_graphics, m_scheduler, info, scaled);
+					id = insert();
 					continue;
 				}
 			}
@@ -473,7 +505,7 @@ ImageId TextureCache::InsertImage(const ImageInfo& info, ImageId keep, bool scal
 		// No GPU-authored contents or current-frame buffers are discarded.
 		if (wolverine && attempt == 0 &&
 		    m_buffer_cache.ReclaimColdCleanBuffersForImageOom(512u * GpuBudget::MiB) != 0) {
-			id = m_slot_images.insert(m_graphics, m_scheduler, info, scaled);
+			id = insert();
 			continue;
 		}
 		// Turnip can retain compilation allocations in VkPipelineCache that are
@@ -483,7 +515,7 @@ ImageId TextureCache::InsertImage(const ImageInfo& info, ImageId keep, bool scal
 		// to one while preparing this render target.
 		if (wolverine && attempt == 0 && m_scheduler.Active() &&
 		    m_scheduler.Context().GetPipelineCache().ReleaseDriverCacheForImageOom(m_scheduler)) {
-			id = m_slot_images.insert(m_graphics, m_scheduler, info, scaled);
+			id = insert();
 			continue;
 		}
 		// When its 4-KiB image pool cannot accommodate another allocation,
@@ -498,7 +530,7 @@ ImageId TextureCache::InsertImage(const ImageInfo& info, ImageId keep, bool scal
 			m_graphics.LogMemoryBudget();
 			GpuFatal("vmaCreateImage", vk::Result::eErrorOutOfDeviceMemory);
 		}
-		id = m_slot_images.insert(m_graphics, m_scheduler, info, scaled);
+		id = insert();
 	}
 	if (!info.data.Empty()) {
 		RegisterImage(id);
@@ -1037,6 +1069,8 @@ bool TextureCache::CopyD16(Image& destination, Image& source) {
 
 void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 	RefreshCopySource(source_id);
+	UseWholeImage(source_id);
+	UseWholeImage(destination_id);
 	auto& destination = m_slot_images[destination_id];
 	auto& source      = m_slot_images[source_id];
 	TrackImage(destination_id);
@@ -1107,6 +1141,8 @@ void TextureCache::CopyStencil(ImageId destination_id, ImageId source_id) {
 void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint32_t mip,
                                 uint32_t layer) {
 	RefreshCopySource(source_id);
+	UseWholeImage(source_id);
+	UseWholeImage(destination_id);
 	if (m_slot_images[destination_id].IsBufferModified()) {
 		RefreshImage(destination_id);
 	}
@@ -1826,6 +1862,174 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 	restore_scale();
 }
 
+// Games stream textures into arrays of hundreds of MiB. One upload of such an array needs its size
+// three times, for the staging copy, the detiled data and the image, and every page that the game
+// writes brings the next one. Upload a few layers at a time instead, and only those that changed.
+// Whether every byte of data equals code, comparing eight bytes at a time.
+static bool UniformBytes(const uint8_t* data, size_t size, uint8_t code) {
+	const uint64_t pattern = uint64_t {code} * 0x0101010101010101ull;
+	size_t         i       = 0;
+	for (; i + sizeof(uint64_t) <= size; i += sizeof(uint64_t)) {
+		uint64_t word = 0;
+		std::memcpy(&word, data + i, sizeof(word));
+		if (word != pattern) {
+			return false;
+		}
+	}
+	for (; i < size; i++) {
+		if (data[i] != code) {
+			return false;
+		}
+	}
+	return true;
+}
+
+void TextureCache::SetHostPart(ImageId id, uint32_t first_level, uint32_t layers) {
+	auto& image = m_slot_images[id];
+	if (image.bindless_pinned) {
+		image.bindless_pinned = false;
+		if (on_bindless_unregister) on_bindless_unregister(id);
+	}
+	const auto accounted = image.AccountedSize();
+	while (!image.SetHostPart(first_level, layers)) {
+		if (!EvictForAllocation(id, false)) {
+			m_graphics.LogMemoryBudget();
+			GpuFatal("vmaCreateImage", vk::Result::eErrorOutOfDeviceMemory);
+		}
+	}
+	if (image.registered) {
+		m_total_used_memory += image.AccountedSize() - accounted;
+	}
+}
+
+// Copies between images need all of them.
+void TextureCache::UseWholeImage(ImageId id) {
+	auto& image = m_slot_images[id];
+	if (image.HasWholeMemory()) {
+		return;
+	}
+	SetHostPart(id, 0, image.info.resources.layers);
+	image.MarkCpuDirty();
+	InitializeImage(id);
+}
+
+// Before a view from this level on. Levels the game has not used for some time lose their memory.
+void TextureCache::UseLevel(ImageId id, uint32_t level) {
+	constexpr uint64_t kUnusedFrames = 120;
+	auto&              image         = m_slot_images[id];
+	if (level == image.HostLevel()) {
+		image.level_tick = m_gc_tick;
+		return;
+	}
+	if (level > image.HostLevel() && m_gc_tick - image.level_tick < kUnusedFrames) {
+		return;
+	}
+	if (image.IsGpuModified() || !PartialLevels(image.info)) {
+		image.level_tick = m_gc_tick;
+		return;
+	}
+	SetHostPart(id, level, image.HostLayers());
+	image.level_tick = m_gc_tick;
+	image.MarkCpuDirty();
+}
+
+bool TextureCache::UploadChangedLayers(ImageId id) {
+	auto&              image   = m_slot_images[id];
+	constexpr uint64_t kStep   = 16ull << 20u;
+	const auto&        info    = image.info;
+	const auto         binding = UploadBinding(image);
+	const auto         layers  = info.resources.layers;
+	if (info.data.size < kLargeArray || layers < 2 || image.HostLevel() != 0 || image.depth_id || image.scaled ||
+	    image.IsBufferModified() || !image.kept_gpu_layers.empty() || info.IsDepth() ||
+	    (binding != BindingType::Texture && binding != BindingType::Storage) ||
+	    !info.Layers(0, 1) || m_buffer_cache.IsRegionGpuModified(info.data.address, info.data.size)) {
+		if (image.HostLayers() != layers) {
+			SetHostPart(id, 0, layers);
+		}
+		image.layer_hashes.clear();
+		return false;
+	}
+	const uint64_t stride = info.tiled_slice_stride;
+	const auto     step   = static_cast<uint32_t>(std::clamp<uint64_t>(kStep / stride, 1, layers));
+
+	std::vector<uint8_t> data(step * stride);
+	const auto           read = [&](uint32_t begin, uint32_t count) {
+        if (!LibKernel::Memory::TryReadSparseBacking(info.data.address + begin * stride, data.data(),
+                                                     count * stride)) {
+            EXIT("TextureCache: failed to read mapped guest image backing\n");
+        }
+	};
+	if (image.HostLayers() != layers) {
+		const auto empty        = EmptyLayers(info);
+		const auto first_unused = image.HostLayers() - empty;
+		uint32_t   used         = layers;
+		while (used > first_unused) {
+			const auto count = std::min(step, used - first_unused);
+			read(used - count, count);
+			uint32_t layer = count;
+			while (layer != 0 && UniformBytes(data.data() + (layer - 1) * stride, stride, 0)) {
+				layer--;
+			}
+			used = used - count + layer;
+			if (layer != 0) {
+				break;
+			}
+		}
+		if (used > first_unused) {
+			const auto unit = std::max(layers / (16 * empty), 4u) * empty;
+			SetHostPart(id, 0, std::min((used + empty + unit - 1) / unit * unit, layers));
+		}
+	}
+
+	const auto host_layers = image.HostLayers();
+	auto&      hashes      = image.layer_hashes;
+	uint32_t   uploaded    = 0;
+	for (uint32_t begin = 0; begin < host_layers; begin += step) {
+		const auto count = std::min(step, host_layers - begin);
+		read(begin, count);
+		const auto changed = [&](uint32_t layer) {
+			const auto hash = XXH3_64bits(data.data() + layer * stride, static_cast<size_t>(stride));
+			if (begin + layer == hashes.size()) {
+				hashes.push_back(hash);
+				return true;
+			}
+			return std::exchange(hashes[begin + layer], hash) != hash;
+		};
+		for (uint32_t layer = 0; layer < count;) {
+			if (!changed(layer)) {
+				layer++;
+				continue;
+			}
+			const auto run = layer++;
+			bool       end = false;
+			while (layer < count && !end) {
+				end = !changed(layer++);
+			}
+			const auto run_count = layer - run - (end ? 1u : 0u);
+			const auto part      = info.Layers(begin + run, run_count);
+			const auto [source, source_offset] = m_buffer_cache.StageImageData(
+			    std::span(data).subspan(run * stride, run_count * stride));
+			const auto linear = m_tiler.Detile(source->Handle(), source_offset, *part);
+			auto       copies = part->BufferCopies(linear.offset);
+			for (auto& copy: copies) {
+				copy.imageSubresource.baseArrayLayer += begin + run;
+			}
+			image.Upload(copies, linear.buffer, linear.offset, linear.size);
+			uploaded += run_count;
+		}
+	}
+	Common::PerfStats::Count(Common::PerfStats::Counter::ImageUploadBytes, uploaded * stride);
+	static std::atomic<uint32_t> logged = 0;
+	if (logged.fetch_add(1, std::memory_order_relaxed) < 64) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "TextureCache: uploaded {} of {} layers ({} with memory) of the {} MiB array at 0x{:x} "
+		    "({}x{}, format {})\n",
+		    uploaded, layers, host_layers, info.data.size >> 20u, info.data.address,
+		    info.extent.width, info.extent.height, static_cast<uint32_t>(info.guest_format)));
+	}
+	return true;
+}
+
 void TextureCache::InitializeImage(ImageId id) {
 	auto& image = m_slot_images[id];
 	if (image.info.data.Empty()) {
@@ -1844,12 +2048,24 @@ void TextureCache::InitializeImage(ImageId id) {
 	const bool upload = image.IsBufferModified() || image.IsCpuDirty();
 	if (upload) {
 		NoteDsRadianceCache(m_scheduler.CurrentTick(), image, "upload");
-		const auto [source, source_offset] =
-		    m_buffer_cache.ObtainBufferForImage(image.info.data.address, image.info.data.size);
-		if (source == nullptr) {
-			EXIT("TextureCache: failed to obtain image upload source\n");
+		if (!UploadChangedLayers(id)) {
+			const auto part =
+			    image.HostLevel() != 0 ? image.info.LevelsFrom(image.HostLevel()) : std::nullopt;
+			const auto data = part ? part->data : image.info.data;
+			const auto [source, source_offset] =
+			    m_buffer_cache.ObtainBufferForImage(data.address, data.size);
+			if (source == nullptr) {
+				EXIT("TextureCache: failed to obtain image upload source\n");
+			}
+			if (part) {
+				Common::PerfStats::Count(Common::PerfStats::Counter::ImageUploadBytes, data.size);
+				const auto linear = m_tiler.Detile(source->Handle(), source_offset, *part);
+				image.Upload(part->BufferCopies(linear.offset), linear.buffer, linear.offset,
+				             linear.size);
+			} else {
+				UploadImage(image, *source, source_offset);
+			}
 		}
-		UploadImage(image, *source, source_offset);
 		image.ClearBufferModified();
 	}
 	if (image.IsCpuDirty()) {
@@ -1858,25 +2074,6 @@ void TextureCache::InitializeImage(ImageId id) {
 	// Reprotect only the slices released for their CPU upload after the data
 	// is on the GPU; all other guest shadow-map layers remained watched.
 	if (!image.kept_gpu_layers.empty() || !image.kept_unwatched.empty()) RestoreKeptTracking(id);
-}
-
-// Whether every byte of data equals code, comparing eight bytes at a time.
-static bool UniformBytes(const uint8_t* data, size_t size, uint8_t code) {
-	const uint64_t pattern = uint64_t {code} * 0x0101010101010101ull;
-	size_t         i       = 0;
-	for (; i + sizeof(uint64_t) <= size; i += sizeof(uint64_t)) {
-		uint64_t word = 0;
-		std::memcpy(&word, data + i, sizeof(word));
-		if (word != pattern) {
-			return false;
-		}
-	}
-	for (; i < size; i++) {
-		if (data[i] != code) {
-			return false;
-		}
-	}
-	return true;
 }
 
 void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
@@ -2728,7 +2925,9 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, UniqueImageH
 			if (placement) { view_mip = -1; view_layer = -1; }
 			const bool target = desc.type == BindingType::RenderTarget ||
 			                    desc.type == BindingType::DepthTarget;
-			result         = InsertImage(desc.info, {}, target);
+			result         = InsertImage(desc.info, {}, target,
+			                             desc.type == BindingType::Texture ? desc.view_info.base_level : 0);
+			m_slot_images[result].level_tick = m_gc_tick;
 			auto& inserted = m_slot_images[result];
 			if (Common::PerfStats::Enabled()) {
 				const Image* overlapping = nullptr;
@@ -2844,6 +3043,7 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 		image.MarkGpuModified();
 	}
 	if (!image.info.data.Empty()) {
+		UseLevel(id, desc.type == BindingType::Texture ? desc.view_info.base_level : 0);
 		RefreshImage(id);
 		// PC parity: a pending uniform HTile depth clear must be applied
 		// before the image is sampled (not only on a depth target bind).

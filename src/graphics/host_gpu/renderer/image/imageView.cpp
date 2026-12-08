@@ -346,6 +346,17 @@ vk::ImageView Image::FindView(const ImageViewInfo& view_info) {
 	const bool  is_storage = static_cast<bool>(normalized.usage & vk::ImageUsageFlagBits::eStorage);
 	NormalizeViewFormatAspect(normalized.format, normalized.aspect);
 	normalized.usage = is_storage ? vk::ImageUsageFlagBits::eStorage : vk::ImageUsageFlags {};
+	if (!HasWholeMemory()) {
+		const auto layers = HostLayers();
+		// TextureCache::UseLevel makes sure that this level has memory.
+		const auto end         = normalized.base_level + normalized.level_count;
+		normalized.base_level  = std::max(normalized.base_level, m_host_level) - m_host_level;
+		normalized.level_count = std::max(end, m_host_level + 1) - m_host_level - normalized.base_level;
+		const bool cube = normalized.type == vk::ImageViewType::eCube ||
+		                  normalized.type == vk::ImageViewType::eCubeArray;
+		normalized.base_layer  = std::min(normalized.base_layer, layers - (cube ? 6 : 1));
+		normalized.layer_count = std::min(normalized.layer_count, layers - normalized.base_layer);
+	}
 	for (const auto& cached: views) {
 		if (cached.info == normalized) {
 			return cached.view;

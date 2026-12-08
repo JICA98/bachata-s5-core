@@ -203,7 +203,7 @@ private:
 	// keep: an image the caller still uses after the insert; eviction leaves it alone.
 	// scaled: allocate at the render scale when the image qualifies (Image::scalable).
 	[[nodiscard]] ImageId InsertImage(const ImageInfo& info, ImageId keep = {},
-	                                  bool scaled = false);
+	                                  bool scaled = false, uint32_t first_level = 0);
 	// --render-scale: brings two images that are about to be copied between to the same
 	// backing size (both scaled when both can be, else both at guest size).
 	void MatchScale(Image& first, Image& second);
@@ -245,6 +245,10 @@ private:
 	void                        InitializeImage(ImageId id);
 	[[nodiscard]] bool          CanDownload(const Image& image) const;
 	void UploadImage(Image& image, Buffer& source, uint64_t source_offset);
+	bool UploadChangedLayers(ImageId id);
+	void SetHostPart(ImageId id, uint32_t first_level, uint32_t layers);
+	void UseWholeImage(ImageId id);
+	void UseLevel(ImageId id, uint32_t level);
 	static void NoteVideoUpload(const Image& image);
 	void DownloadImage(Image& image, Buffer& destination, uint64_t destination_offset,
 	                   uint64_t destination_size, uint32_t levels);

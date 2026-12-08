@@ -222,6 +222,8 @@ public:
 	void PublishWalkView(WalkReader::ViewPublisher& publisher) const;
 	[[nodiscard]] bool IsRegionCpuModified(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsRegionGpuModified(uint64_t vaddr, uint64_t size);
+	// Image data that the caller read from guest memory, in a buffer for the GPU.
+	[[nodiscard]] std::pair<Buffer*, uint64_t> StageImageData(std::span<const uint8_t> data);
     [[nodiscard]] bool TryKnownColorMetadataByte(uint64_t address, uint64_t bytes, uint8_t& code,
                                                   bool legacy_buffer_only=false);
     void RecordComputeColorZero(uint64_t address,uint64_t bytes,vk::Buffer bound,uint64_t offset,

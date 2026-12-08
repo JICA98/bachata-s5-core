@@ -52,8 +52,9 @@ class Image final {
 public:
 	// scaled_hint: allocate the backing at the render scale when the image qualifies (an image
 	// first seen as a color or depth target). See renderScale.h.
+	// host_level, host_layers: see HostLevel() and HostLayers(), 0 for all.
 	Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageInfo& info,
-	      bool scaled_hint = false);
+	      bool scaled_hint = false, uint32_t host_level = 0, uint32_t host_layers = 0);
 	~Image();
 	KYTY_CLASS_NO_COPY(Image);
 
@@ -143,6 +144,7 @@ public:
 
 	[[nodiscard]] bool IsGpuModified() const noexcept { return m_gpu_modified; }
 	void               MarkGpuModified() noexcept {
+		layer_hashes.clear();
 		++m_content_version;
 		m_gpu_modified = true;
 	}
@@ -179,9 +181,31 @@ public:
 	}
 	[[nodiscard]] bool IsTracked() const noexcept { return track_addr != 0 && track_addr_end != 0; }
 	[[nodiscard]] uint64_t AccountedSize() const noexcept {
-		return backing.image == nullptr ? 0 : Common::AlignUp(info.data.size, 1024);
+		if (backing.image == nullptr) {
+			return 0;
+		}
+		auto size = info.data.size;
+		for (uint32_t level = 0; level < m_host_level; level++) {
+			size -= std::min(size, info.mip_layout[level].size);
+		}
+		return Common::AlignUp(size / info.resources.layers * HostLayers(), 1024);
 	}
 	[[nodiscard]] uint64_t HashGuestEdges() const;
+
+	// Games create large texture arrays and fill only their first layers. Such an array has memory
+	// for these and an empty layer, which is also what a shader gets for every layer after it.
+	[[nodiscard]] uint32_t HostLayers() const noexcept {
+		return m_host_layers != 0 ? m_host_layers : info.resources.layers;
+	}
+	// Games that stream textures describe them with all levels and use only those that are loaded.
+	// The image has memory from this level on.
+	[[nodiscard]] uint32_t HostLevel() const noexcept { return m_host_level; }
+	[[nodiscard]] uint32_t HostLevels() const noexcept { return info.resources.levels - m_host_level; }
+	[[nodiscard]] bool     HasWholeMemory() const noexcept {
+        return m_host_level == 0 && HostLayers() == info.resources.layers;
+	}
+	// Replaces the memory, which loses the contents. False when there is not enough.
+	[[nodiscard]] bool SetHostPart(uint32_t first_level, uint32_t layers);
 
 	ImageInfo        info;
 	VulkanImage      backing;
@@ -204,6 +228,9 @@ public:
 	// in kept_unwatched were explicitly removed from page watches until refresh.
 	std::vector<uint8_t>         kept_gpu_layers;
 	std::vector<GuestRange>      kept_unwatched;
+	// What each layer of a large array was last uploaded from (TextureCache::UploadChangedLayers).
+	// Empty when the image also has other contents.
+	std::vector<uint64_t>        layer_hashes;
 	mutable uint32_t query_epoch    = 0;
 	uint64_t         track_addr     = 0;
 	uint64_t         track_addr_end = 0;
@@ -213,6 +240,8 @@ public:
 	// The current stencil plane's mapping into the depth image, also retained by its association.
 	ImageSubresourceRange stencil_subresources;
 	uint64_t         tick_accessed_last = 0;
+	// When the first level with memory was used last (TextureCache::UseLevel).
+	uint64_t         level_tick = 0;
 	uint64_t         gpu_write_order = 0; // assigned when TextureCache commits GPU writes
 	size_t           lru_id             = 0;
 	// CommandBuffer::PassSerial() of the last render pass a draw used this image in.
@@ -231,6 +260,7 @@ private:
 	[[nodiscard]] static vk::ImageAspectFlags FullAspectMask(vk::Format format) noexcept;
 	[[nodiscard]] bool                        CreateBacking(vk::Extent3D extent, VulkanImage& out);
 	void                                      SwapBackings();
+	[[nodiscard]] vk::Extent3D                HostExtent() const;
 	[[nodiscard]] static uint32_t             CopyRows(uint64_t row_size, uint32_t rows,
 	                                                   uint64_t capacity) noexcept;
 	[[nodiscard]] static uint32_t             CopyExtent(uint32_t source, uint32_t destination,
@@ -244,6 +274,8 @@ private:
 	// --render-scale: the backing of the other size (and its views) while `backing` is active.
 	VulkanImage                  m_alternate_backing;
 	std::vector<CachedImageView> m_alternate_views;
+	uint32_t          m_host_level      = 0;
+	uint32_t          m_host_layers     = 0;
 	uint64_t          m_maybe_cpu_hash  = 0;
 	bool              m_cpu_dirty       = false;
 	bool              m_maybe_cpu_dirty = false;

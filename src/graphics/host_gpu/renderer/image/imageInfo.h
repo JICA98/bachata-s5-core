@@ -13,6 +13,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -65,6 +66,8 @@ struct ImageMipInfo {
 	auto     operator<=>(const ImageMipInfo&) const = default;
 };
 
+struct ImageTransferPart;
+
 struct ImageInfo {
 	GuestRange                   data;
 	GuestRange                   stencil;
@@ -107,6 +110,16 @@ struct ImageInfo {
 			default: return ColorTransform::None;
 		}
 	}
+	// Splits a tiled image into parts whose tiled and linear bytes both fit in `limit`. Empty if
+	// a part that cannot be split further is still larger.
+	[[nodiscard]] std::vector<ImageTransferPart> TransferParts(uint32_t levels,
+	                                                                  uint64_t limit) const;
+
+	// Some whole layers of a tiled array with all their levels. Its data is the part of the guest
+	// range that holds them. Nothing for other images.
+	[[nodiscard]] std::optional<ImageInfo> Layers(uint32_t first, uint32_t count) const;
+	// A tiled image without its largest levels. Nothing for other images.
+	[[nodiscard]] std::optional<ImageInfo> LevelsFrom(uint32_t first) const;
 	[[nodiscard]] constexpr bool HasStencil() const noexcept { return !stencil.Empty(); }
 	[[nodiscard]] constexpr bool HasMetadata() const noexcept {
 		return metadata.kind != ImageMetadataKind::None;
@@ -143,6 +156,16 @@ struct ImageInfo {
 		return -1;
 	}
 	[[nodiscard]] int32_t SliceOf(const ImageInfo& container, int32_t mip) const noexcept;
+};
+
+// Some layers or rows of one mip level. Its own offsets start at zero; the ranges say where its bytes
+// are in the whole image.
+struct ImageTransferPart {
+	ImageInfo image;
+	uint64_t  tiled_offset  = 0;
+	uint64_t  tiled_size    = 0;
+	uint64_t  linear_offset = 0;
+	uint64_t  linear_size   = 0;
 };
 
 struct ImageViewInfo {

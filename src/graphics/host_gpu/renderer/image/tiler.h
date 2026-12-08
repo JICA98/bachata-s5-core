@@ -9,6 +9,7 @@
 #include <array>
 #include <memory>
 #include <span>
+#include <vector>
 
 namespace Libs::Graphics {
 
@@ -91,6 +92,14 @@ private:
 		uint16_t params_size;
 		uint16_t pipeline_slot;
 	};
+	// One dispatch: an image, or a part of one that does not fit in a storage buffer descriptor.
+	struct Part {
+		Tiling   tiling;
+		uint64_t source_offset;
+		uint64_t source_size;
+		uint64_t target_offset;
+		uint64_t target_size;
+	};
 	struct Conversion {
 		uint32_t src_base;
 		uint32_t dst_base;
@@ -114,9 +123,13 @@ private:
 	[[nodiscard]] Tiling Prepare(bool tile, uint64_t tiled_capacity, uint64_t linear_capacity,
 	                             const ImageInfo& info, uint32_t levels, uint64_t source_base,
 	                             uint64_t target_base);
-	void                 Record(vk::Buffer source, uint64_t source_offset, uint64_t source_capacity,
-	                            vk::Buffer target, uint64_t target_offset, uint64_t target_capacity,
-	                            const Tiling& tiling, bool clear_target);
+	[[nodiscard]] std::vector<Part> PrepareParts(bool tile, uint64_t source_offset,
+	                                             uint64_t source_capacity, uint64_t target_offset,
+	                                             uint64_t target_capacity, const ImageInfo& info,
+	                                             uint32_t levels);
+	void Record(vk::Buffer source, uint64_t source_offset, uint64_t source_capacity,
+	            vk::Buffer target, uint64_t target_offset, uint64_t target_capacity,
+	            std::span<const Part> parts, bool clear_target);
 	[[nodiscard]] vk::Pipeline GetPipeline(uint32_t slot);
 	[[nodiscard]] vk::Pipeline CreatePipeline(std::span<const uint32_t>     code,
 	                                          const vk::SpecializationInfo* specialization) const;
@@ -124,7 +137,11 @@ private:
 	GraphicContext&                         m_graphics;
 	CommandScheduler&                       m_scheduler;
 	StreamBuffer&                           m_stream_buffer;
-	std::array<std::unique_ptr<Buffer>, 2>   m_scratch;
+	struct Scratch {
+		std::unique_ptr<Buffer> buffer;
+		uint64_t                needed_tick = 0; // when most of the buffer was last used
+	};
+	std::array<Scratch, 2>                  m_scratch;
 	vk::DescriptorSetLayout                 m_descriptor_layout = nullptr;
 	vk::PipelineLayout                      m_pipeline_layout   = nullptr;
 	std::array<vk::Pipeline, PipelineCount> m_pipelines {};
