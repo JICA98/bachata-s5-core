@@ -9,6 +9,8 @@
 #include "common/logging/log.h"
 
 #include <atomic>
+#include <cerrno>
+#include <cstring>
 #include <chrono>
 #include <cstdio>
 #include <dirent.h>
@@ -316,6 +318,37 @@ bool NameIsCritical(std::string_view name) {
 
 } // namespace
 
+// KYTY_CPU_UCLAMP_MIN=<1..1024>: asks the scheduler to count the GPU command thread as at least this
+// loaded (utilization clamp). The thread waits on the GPU for part of every frame, so the governor
+// otherwise lowers the clock of its core although the frame is limited by this thread. Unset: no
+// request. The kernel or the app's system call filter may refuse it; the result is logged.
+void RequestClockFloor(int32_t tid) {
+	static const long floor = [] {
+		const char* value = std::getenv("KYTY_CPU_UCLAMP_MIN");
+		return value != nullptr ? std::strtol(value, nullptr, 10) : 0L;
+	}();
+	if (floor <= 0 || floor > 1024) {
+		return;
+	}
+	struct Attr {
+		uint32_t size, policy;
+		uint64_t flags;
+		int32_t  nice;
+		uint32_t priority;
+		uint64_t runtime, deadline, period;
+		uint32_t util_min, util_max;
+	} attr {};
+	constexpr uint64_t kKeepPolicy = 0x08, kKeepParams = 0x10, kUtilClampMin = 0x20;
+	attr.size     = sizeof(attr);
+	attr.flags    = kKeepPolicy | kKeepParams | kUtilClampMin;
+	attr.util_min = static_cast<uint32_t>(floor);
+	const long result = syscall(SYS_sched_setattr, tid, &attr, 0);
+	char line[128];
+	std::snprintf(line, sizeof(line), "ThreadPlacement: clock floor %ld for thread %d: %s\n", floor, tid,
+	              result == 0 ? "ok" : std::strerror(errno));
+	Log::WriteToConsoleAndLog(line);
+}
+
 void RegisterCurrentThread(Role role, std::string_view name) {
 	const bool critical = role == Role::GpuCommand || role == Role::GpuRecord || NameIsCritical(name);
 	std::lock_guard lock(g_mutex);
@@ -324,6 +357,7 @@ void RegisterCurrentThread(Role role, std::string_view name) {
 	}
 	const auto tid = Tid();
 	if (role == Role::GpuCommand) g_pm4_tid = tid;
+	if (role == Role::GpuCommand) RequestClockFloor(tid);
 	if (critical) {
 		if (!IsCritical(tid)) {
 			g_critical.push_back(tid);

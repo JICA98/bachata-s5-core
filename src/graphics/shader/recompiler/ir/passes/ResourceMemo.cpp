@@ -1,4 +1,5 @@
 #include "graphics/shader/recompiler/ir/passes/ResourceMemo.h"
+#include "common/logging/log.h"
 #include "common/ufcPureSrtStats.h"
 #include "common/srtArithmeticPolicy.h"
 #include "graphics/shader/recompiler/ir/passes/ExactMemoKey.h"
@@ -12,6 +13,10 @@
 #include <bit>
 #include <cstdlib>
 #include <cstring>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
 
@@ -105,6 +110,95 @@ bool TraceEnabled() {
 	}();
 	return enabled;
 }
+
+// KYTY_SRT_MEMO_REPORT=1: every 100,000 lookups of a thread, its twenty shaders with the most lookups
+// go to the log with how the lookups ended, and how many of them had user data (the words the plan
+// reads) that the same shader also had in the window before. For measurements only.
+class MemoReport {
+public:
+	static bool Enabled() {
+		static const bool enabled = [] {
+			const char* value = std::getenv("KYTY_SRT_MEMO_REPORT");
+			return value != nullptr && value[0] == '1';
+		}();
+		return enabled;
+	}
+	MemoReport(const ResourcePlan& plan, const SrtRuntime& runtime) {
+		if (!Enabled()) return;
+		m_active = true;
+		m_shader = plan.shader_hash;
+		m_before = Now();
+		uint64_t hash = 0xcbf29ce484222325ull ^ runtime.shader_base;
+		for (size_t i = 0; i < runtime.user_data.size(); ++i) {
+			if (i < 64 && ((plan.resource_user_data_mask >> i) & 1u) == 0) continue;
+			hash = (hash ^ runtime.user_data[i]) * 0x100000001b3ull;
+			hash ^= hash >> 29u;
+		}
+		m_key = hash;
+	}
+	~MemoReport() {
+		if (!m_active) return;
+		const auto after = Now();
+		auto&      row   = Rows()[m_shader];
+		row.lookups++;
+		for (size_t i = 0; i < row.ended.size(); ++i) row.ended[i] += after[i] - m_before[i];
+		if (row.previous.contains(m_key)) row.repeated++;
+		if (row.current.size() < 8192) row.current.insert(m_key);
+		static thread_local uint64_t total = 0;
+		if (++total % 100000u == 0) Dump();
+	}
+
+private:
+	struct Row {
+		uint64_t                     lookups = 0, repeated = 0;
+		std::array<uint64_t, 6>      ended {};
+		std::unordered_set<uint64_t> previous, current;
+	};
+	static std::array<uint64_t, 6> Now() {
+		return {g_hits.load(std::memory_order_relaxed),          g_misses.load(std::memory_order_relaxed),
+		        g_stale.load(std::memory_order_relaxed),         g_uncached.load(std::memory_order_relaxed),
+		        g_cooldown_skips.load(std::memory_order_relaxed), g_admission_skips.load(std::memory_order_relaxed)};
+	}
+	static std::unordered_map<uint64_t, Row>& Rows() {
+		static thread_local std::unordered_map<uint64_t, Row> rows;
+		return rows;
+	}
+	static void Dump() {
+		auto&                                 rows = Rows();
+		std::vector<std::pair<uint64_t, Row*>> order;
+		uint64_t                              lookups = 0;
+		for (auto& [shader, row]: rows) {
+			order.emplace_back(shader, &row);
+			lookups += row.lookups;
+		}
+		std::ranges::sort(order, [](const auto& l, const auto& r) { return l.second->lookups > r.second->lookups; });
+		char line[256];
+		std::snprintf(line, sizeof(line), "[MEMO_REPORT] shaders=%zu lookups=%llu\n", order.size(),
+		              static_cast<unsigned long long>(lookups));
+		Log::WriteToConsoleAndLog(line);
+		for (size_t i = 0; i < order.size() && i < 20; ++i) {
+			const auto& row = *order[i].second;
+			std::snprintf(line, sizeof(line),
+			              "[MEMO_REPORT] shader=%016llx lookups=%llu hits=%llu misses=%llu stale=%llu uncached=%llu "
+			              "cooldown=%llu admission=%llu keys=%zu repeated=%llu\n",
+			              static_cast<unsigned long long>(order[i].first), static_cast<unsigned long long>(row.lookups),
+			              static_cast<unsigned long long>(row.ended[0]), static_cast<unsigned long long>(row.ended[1]),
+			              static_cast<unsigned long long>(row.ended[2]), static_cast<unsigned long long>(row.ended[3]),
+			              static_cast<unsigned long long>(row.ended[4]), static_cast<unsigned long long>(row.ended[5]),
+			              row.current.size(), static_cast<unsigned long long>(row.repeated));
+			Log::WriteToConsoleAndLog(line);
+		}
+		for (auto& [shader, row]: rows) {
+			row.previous = std::move(row.current);
+			row.current.clear();
+			row.lookups = row.repeated = 0;
+			row.ended.fill(0);
+		}
+	}
+	bool                    m_active = false;
+	uint64_t                m_shader = 0, m_key = 0;
+	std::array<uint64_t, 6> m_before {};
+};
 
 void Bump(std::atomic<uint64_t>& counter) {
 	counter.store(counter.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
@@ -423,6 +517,7 @@ std::pair<uint64_t, uint64_t> ResourceMemo::TakePureStats() {
 bool ResourceMemo::Materialize(const ResourcePlan& plan, const SrtRuntime& runtime,
                                ResourceSnapshot& snapshot, ResourceSpecialization& specialization,
                                Output output) {
+	const MemoReport report(plan, runtime);
 	const auto last_output = std::exchange(m_retained_slot, NoSlot);
 	static const bool ufc_pure = [] {
 		const char* title = std::getenv("KYTY_UFC6_PERF");
