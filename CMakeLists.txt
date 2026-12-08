@@ -49,6 +49,14 @@ if(ANDROID)
 	set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 endif()
 
+# Bachata embeds the emulator in its own Android session; see host.cmake in this folder.
+set(KYTY_BACHATA_HOST_DIR "" CACHE PATH "Bachata PS5 host sources (runtime/ps5-host)")
+set(KYTY_SDL_SOURCE_DIR "" CACHE PATH "SDL checkout to build instead of 3rdparty/SDL3")
+if(KYTY_BACHATA_HOST_DIR)
+	add_compile_definitions(KYTY_BACHATA=1)
+	include_directories("${KYTY_BACHATA_HOST_DIR}")
+endif()
+
 if (NOT (WIN32 OR LINUX OR APPLE))
     message(FATAL_ERROR "only Windows, Linux, macOS and Android builds are supported")
 endif()
@@ -428,7 +436,7 @@ endif()
 
 # Android ships SDL as libSDL3.so next to libmain.so, which is what SDLActivity
 # loads by default; desktop links SDL statically into the executable.
-if(KYTY_ANDROID)
+if(KYTY_ANDROID AND NOT KYTY_BACHATA_HOST_DIR)
 	set(KYTY_SDL3_LIBRARY SDL3::SDL3-shared)
 else()
 	set(KYTY_SDL3_LIBRARY SDL3::SDL3-static)
@@ -1308,4 +1316,8 @@ if(KYTY_BUILD_LAUNCHER)
 endif()
 if(KYTY_CLANG_CL)
 	install(FILES "${KYTY_THIRD_PARTY_DIR}/winpthread/bin/libwinpthread-1.dll" DESTINATION .)
+endif()
+
+if(KYTY_BACHATA_HOST_DIR)
+	include("${KYTY_BACHATA_HOST_DIR}/host.cmake")
 endif()

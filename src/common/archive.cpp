@@ -15,6 +15,10 @@
 #include <utility>
 #include <zarchive/zarchivereader.h>
 
+#if defined(KYTY_BACHATA)
+#include "ps5_core.h"
+#endif
+
 // POSIX hosts and MinGW's pthread-backed libstdc++ have cancellable condition waits.
 // MSVC/ClangCL and MinGW's native Win32 threading backend do not use pthread waits.
 // Bionic has no thread cancellation at all, so there is nothing to defer there.
@@ -82,6 +86,9 @@ struct ArchiveFormat {
 };
 
 constexpr ArchiveFormat Formats[] = {
+#if defined(KYTY_BACHATA)
+    {".saf", Bachata::Ps5::OpenContent, nullptr},
+#endif
     {".zar", OpenZArchive, nullptr},
     {".exfat", OpenExfatImage, nullptr},
     {".img", OpenExfatImage, IsExfatImageFile},

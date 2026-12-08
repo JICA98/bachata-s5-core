@@ -981,12 +981,16 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 }
 
 static void VulkanGetExtensions(VulkanExtensions& r) {
+#if defined(KYTY_BACHATA)
+	r.required_extensions = {VK_KHR_SURFACE_EXTENSION_NAME, "VK_KHR_android_surface"};
+#else
 	uint32_t required_extensions_count = 0;
 
 	const char* const* extensions = SDL_Vulkan_GetInstanceExtensions(&required_extensions_count);
 	EXIT_NOT_IMPLEMENTED(extensions == nullptr);
 	EXIT_NOT_IMPLEMENTED(required_extensions_count == 0);
 	r.required_extensions.assign(extensions, extensions + required_extensions_count);
+#endif
 
 	r.available_extensions =
 	    EnumerateVulkan<vk::ExtensionProperties>( // @suppress("Ambiguous problem")

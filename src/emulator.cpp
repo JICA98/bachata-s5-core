@@ -31,6 +31,10 @@
 #include <filesystem>
 #include <thread>
 
+#if defined(KYTY_BACHATA)
+#include "ps5_host.h"
+#endif
+
 namespace Emulator {
 
 static void PrintSystemInfo() {
@@ -181,6 +185,9 @@ static void Execute(const std::filesystem::path& game_patch) {
 		    rt->Execute(*static_cast<const std::filesystem::path*>(param));
 	    },
 	    &patch_path);
+#if defined(KYTY_BACHATA)
+	Bachata::Ps5::CoreStarted();
+#endif
 	Libs::Graphics::WindowRun();
 	std::quick_exit(0);
 }
@@ -224,6 +231,12 @@ void Run(const RunOptions& options) {
 			}
 		}
 	}
+
+#if defined(KYTY_BACHATA)
+	// Registered first, so it runs after the handlers below.
+	EXIT_NOT_IMPLEMENTED(atexit([] { Bachata::Ps5::CoreStopped(); }) != 0);
+	EXIT_NOT_IMPLEMENTED(at_quick_exit([] { Bachata::Ps5::CoreStopped(); }) != 0);
+#endif
 
 	int ok = atexit(KytyClose);
 	EXIT_NOT_IMPLEMENTED(ok != 0);

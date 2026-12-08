@@ -14,11 +14,21 @@
 #include <utility>
 #include <vector>
 
+#if defined(KYTY_BACHATA)
+#include "ps5_core.h"
+#endif
+
 // Read-only exFAT (Microsoft exFAT specification). Standard library only: the host unit test
 // compiles this file without the generated cmake_config.h.
 
 namespace Common {
 namespace {
+
+#if defined(KYTY_BACHATA)
+using ImageFile = Bachata::Ps5::ImageFile;
+#else
+using ImageFile = std::ifstream;
+#endif
 
 // MBR and GPT addresses are always in 512-byte logical blocks, whatever the volume uses.
 constexpr uint64_t SectorBytes        = 512;
@@ -59,7 +69,7 @@ uint64_t LoadU64(const uint8_t* p) {
 }
 
 // Reads exactly `size` bytes at `offset`. False on a short read or a seek past the end.
-bool ReadBytes(std::ifstream& file, uint64_t offset, void* data, uint64_t size) {
+bool ReadBytes(ImageFile& file, uint64_t offset, void* data, uint64_t size) {
 	if (size == 0) {
 		return true;
 	}
@@ -69,7 +79,7 @@ bool ReadBytes(std::ifstream& file, uint64_t offset, void* data, uint64_t size) 
 	return file.gcount() == static_cast<std::streamsize>(size);
 }
 
-std::optional<uint64_t> FileSize(std::ifstream& file) {
+std::optional<uint64_t> FileSize(ImageFile& file) {
 	file.seekg(0, std::ios::end);
 	const auto end = static_cast<std::streamoff>(file.tellg());
 	if (end < 0) {
@@ -143,7 +153,7 @@ std::optional<Volume> ParseBootSector(const uint8_t* sector, uint64_t base) {
 	return volume;
 }
 
-std::optional<Volume> ProbeVolume(std::ifstream& file, uint64_t base, uint64_t file_size) {
+std::optional<Volume> ProbeVolume(ImageFile& file, uint64_t base, uint64_t file_size) {
 	if (base > file_size || file_size - base < SectorBytes) {
 		return {};
 	}
@@ -155,7 +165,7 @@ std::optional<Volume> ProbeVolume(std::ifstream& file, uint64_t base, uint64_t f
 }
 
 // A raw volume at byte 0, or the first exFAT partition of an MBR or GPT disk.
-std::optional<Volume> FindVolume(std::ifstream& file, uint64_t file_size) {
+std::optional<Volume> FindVolume(ImageFile& file, uint64_t file_size) {
 	if (auto volume = ProbeVolume(file, 0, file_size)) {
 		return volume;
 	}
@@ -306,7 +316,7 @@ struct Cursor {
 
 class ExfatReader final: public ArchiveReader {
 public:
-	ExfatReader(std::ifstream&& file, const Volume& volume): m_file(std::move(file)), m_volume(volume) {}
+	ExfatReader(ImageFile&& file, const Volume& volume): m_file(std::move(file)), m_volume(volume) {}
 
 	ExfatReader(const ExfatReader&)            = delete;
 	ExfatReader& operator=(const ExfatReader&) = delete;
@@ -575,7 +585,7 @@ private:
 	}
 
 	std::mutex                                m_mutex;
-	std::ifstream                             m_file;
+	ImageFile                             m_file;
 	Volume                                    m_volume;
 	uint64_t                                  m_root = 0;
 	std::vector<Node>                         m_nodes;
@@ -587,7 +597,7 @@ private:
 } // namespace
 
 bool IsExfatImageFile(const std::filesystem::path& path) {
-	std::ifstream file(path, std::ios::binary);
+	ImageFile file(path, std::ios::binary);
 	if (!file) {
 		return false;
 	}
@@ -596,7 +606,7 @@ bool IsExfatImageFile(const std::filesystem::path& path) {
 }
 
 std::shared_ptr<ArchiveReader> OpenExfatImage(const std::filesystem::path& path) {
-	std::ifstream file(path, std::ios::binary);
+	ImageFile file(path, std::ios::binary);
 	if (!file) {
 		return {};
 	}

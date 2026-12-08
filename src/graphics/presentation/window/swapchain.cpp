@@ -41,6 +41,12 @@
 
 // IWYU pragma: no_include <intrin.h>
 
+#if defined(KYTY_BACHATA)
+#include "ps5_host.h"
+
+#include <utility>
+#endif
+
 namespace Libs::Graphics {
 
 struct Presenter::Frame {
@@ -428,6 +434,9 @@ struct Presenter::Impl {
 
 	// Follows the window lifecycle before a present. False: no surface, drop this frame.
 	[[nodiscard]] bool EnsureSurface();
+#if defined(KYTY_BACHATA)
+	bool surface_is_new = false; // rebuilt, and nothing was shown on it while the game is paused
+#endif
 
 	Image& ResolveSurface(const ImageInfo& info) {
 		TextureCache::ImageDesc desc {};
@@ -1046,6 +1055,27 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 		region.dstOffsets[1].x               = static_cast<int>(m_extent.width);
 		region.dstOffsets[1].y               = static_cast<int>(m_extent.height);
 		region.dstOffsets[1].z               = 1;
+#if defined(KYTY_BACHATA)
+		const auto picture = Bachata::Ps5::PlacePicture(blit.extent.width, blit.extent.height,
+		                                                m_extent.width, m_extent.height);
+		region.srcOffsets[0] = {picture.source.left, picture.source.top, 0};
+		region.srcOffsets[1] = {picture.source.right, picture.source.bottom, 1};
+		region.dstOffsets[0] = {picture.target.left, picture.target.top, 0};
+		region.dstOffsets[1] = {picture.target.right, picture.target.bottom, 1};
+		if (picture.target.left != 0 || picture.target.top != 0) {
+			const vk::ClearColorValue bars {};
+			vk_command.clearColorImage(m_images[m_image_index],
+			                           vk::ImageLayout::eTransferDstOptimal, &bars, 1,
+			                           &to_transfer.subresourceRange);
+			vk::MemoryBarrier cleared {};
+			cleared.sType         = vk::StructureType::eMemoryBarrier;
+			cleared.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+			cleared.dstAccessMask = vk::AccessFlagBits::eTransferWrite;
+			vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+			                           vk::PipelineStageFlagBits::eTransfer,
+			                           vk::DependencyFlags {}, 1, &cleared, 0, nullptr, 0, nullptr);
+		}
+#endif
 		vk_command.blitImage(blit.image, vk::ImageLayout::eTransferSrcOptimal,
 		                     m_images[m_image_index], vk::ImageLayout::eTransferDstOptimal, 1,
 		                     &region, blit_filter);
@@ -1244,6 +1274,13 @@ bool Presenter::PresentLastFrame() {
 void Presenter::FollowWindowLifecycle() {
 	Common::LockGuard lock(m_impl->present_mutex);
 	if (!m_impl->EnsureSurface() && m_impl->pacer.Pending()) m_impl->ResetFrameGen();
+#if defined(KYTY_BACHATA)
+	// The session menu pauses the game with its picture visible, also on a new window.
+	if (std::exchange(m_impl->surface_is_new, false) &&
+	    (m_impl->layers[0].frame != nullptr || m_impl->layers[1].frame != nullptr)) {
+		m_impl->Present();
+	}
+#endif
 }
 
 bool Presenter::IsGuestPaused() const noexcept {
@@ -1466,6 +1503,9 @@ bool Presenter::Impl::EnsureSurface() {
 				lifecycle.Rebuilt(ok, SDL_GetTicks());
 				if (ok) {
 					frames.SetFormat(swapchain.Format());
+#if defined(KYTY_BACHATA)
+					surface_is_new = true;
+#endif
 					LOGF("Window surface back: Vulkan swapchain rebuilt\n");
 				} else if (lifecycle.FailedRebuilds() == 1) {
 					LOGF("Window surface not available yet; retrying every %u ms\n",

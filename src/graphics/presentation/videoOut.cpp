@@ -38,6 +38,9 @@
 #include <list>
 #include <thread>
 #include <vector>
+#if defined(KYTY_BACHATA)
+#include "ps5_host.h"
+#endif
 
 namespace Libs::Graphics {
 struct GraphicContext;
@@ -1326,6 +1329,11 @@ bool FlipQueue::Flip(uint32_t micros) {
 	if (due) {
 		const uint64_t present_begin = LibKernel::KernelGetProcessTimeCounter();
 		m_presenter.Present(std::span(layers.data(), count));
+#if defined(KYTY_BACHATA)
+		// Blank and repeated pictures are not frames of the game: the app would start its stall
+		// timer before the game has shown anything.
+		Bachata::Ps5::FramePresented();
+#endif
 		{
 			// KYTY_CPU_PLACE bit 2: the flip-to-flip time is the ADPF session's work duration.
 			static uint64_t last_present = 0;

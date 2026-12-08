@@ -29,11 +29,15 @@
 #include <magic_enum.hpp>
 #include <pthread.h>
 
-#if defined(KYTY_ANDROID)
+#if defined(KYTY_BACHATA)
+#include "ps5_host.h"
+#elif defined(KYTY_ANDROID)
 // SDLActivity calls the exported SDL_main() of libmain.so. SDL_main.h renames
 // main() below to SDL_main() and exports it on Android.
 #include <SDL3/SDL_main.h>
+#endif
 
+#if defined(KYTY_ANDROID)
 #include <android/log.h>
 #include <unistd.h>
 #endif
@@ -907,7 +911,9 @@ static void UnblockSynchronousSignals() {
 static int Main(int argc, char* argv[]) {
 #if defined(KYTY_ANDROID)
 	UnblockSynchronousSignals();
+#if !defined(KYTY_BACHATA)
 	RedirectStdioToLogcat(argc, argv);
+#endif
     // SIGKILL provenance must run for the failing PS5 title too. Previously this
     // covered only GT (PPSA24156), leaving Neptunia's signal-origin.txt stale
     // from an unrelated PID and making a self-kill indistinguishable from
@@ -979,7 +985,13 @@ static int Main(int argc, char* argv[]) {
 	return 0;
 }
 
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+#if defined(KYTY_BACHATA)
+
+int Bachata::Ps5::CoreMain(int argc, char* argv[]) {
+    return Main(argc, argv);
+}
+
+#elif KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 
 int wmain(int argc, wchar_t* argv[]) {
     std::vector<std::string> utf8_args;

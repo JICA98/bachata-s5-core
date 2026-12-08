@@ -29,6 +29,9 @@
 #include <random>
 #include <system_error>
 #include <vector>
+#if defined(KYTY_BACHATA)
+#include "ps5_host.h"
+#endif
 
 namespace Libs::LibKernel::FileSystem {
 
@@ -288,6 +291,13 @@ MountPoints::HostPath MountPoints::MapToHost(const std::string& mounted_name) {
 			rel_path = Common::RemoveFirst(rel_path, 1);
 		}
 
+#if defined(KYTY_BACHATA)
+		if (p.point == "/app0/" || p.point == "/hostapp/") {
+			if (const auto file = Bachata::Ps5::ReplacementFile(rel_path); !file.empty()) {
+				return {Common::PathFromUtf8(file), false};
+			}
+		}
+#endif
 		const auto native_rel_path = Common::PathFromUtf8(rel_path);
 		if (Common::IsArchivePath(p.dir)) {
 			return {p.dir / native_rel_path, false};

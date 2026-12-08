@@ -94,17 +94,23 @@ else()
 	target_compile_options(zarchive PRIVATE -w)
 endif()
 
-if(ANDROID)
+if(ANDROID AND NOT KYTY_BACHATA_HOST_DIR)
 	# SDLActivity loads libSDL3.so before libmain.so (the emulator).
 	set(SDL_SHARED ON CACHE BOOL "" FORCE)
 else()
 	set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+	set(SDL_STATIC ON CACHE BOOL "" FORCE)
 endif()
 if(APPLE)
 	# SDL's built-in iconv fallback does not support CP932.
 	set(SDL_SYSTEM_ICONV ON CACHE BOOL "Use system iconv for CP932 conversion" FORCE)
 endif()
-add_subdirectory(SDL3)
+if(KYTY_SDL_SOURCE_DIR)
+	set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+	add_subdirectory("${KYTY_SDL_SOURCE_DIR}" SDL3)
+else()
+	add_subdirectory(SDL3)
+endif()
 
 if(ANDROID)
 	# libadrenotools (BSD-2-Clause, pinned submodule): loads a user-supplied Vulkan driver such as

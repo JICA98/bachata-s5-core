@@ -1,3 +1,6 @@
+#if defined(KYTY_BACHATA)
+#include "ps5_core.h"
+#endif
 #include "common/emulatorConfig.h"
 #include "common/trophies.h"
 #include "graphics/presentation/systemOverlay.h"
@@ -155,6 +158,9 @@ static TrophyState* LoadTrophyState(TrophyKey key) {
 	}
 	auto path    = Trophies::UnlocksPath({}, title_id, key.first, key.second);
 	auto unlocks = Trophies::LoadUnlockData(path);
+#if defined(KYTY_BACHATA)
+	Bachata::Ps5::UpdateTrophies(title_id, key.second, package, unlocks, {});
+#endif
 	return &g_states.emplace(key, TrophyState {&package, std::move(unlocks), std::move(path)})
 	            .first->second;
 }
@@ -239,6 +245,18 @@ static void FillGroupInfo(const TrophyState& state, int group_id, const std::str
 	}
 }
 
+#if defined(KYTY_BACHATA)
+static void AnnounceInApp(const TrophyState& state, const std::vector<int>& earned) {
+	std::string title_id;
+	Loader::SystemContentParamSfoGetString("TITLE_ID", &title_id);
+	for (const auto& [key, known]: g_states) {
+		if (&known == &state) {
+			Bachata::Ps5::UpdateTrophies(title_id, key.second, *state.package, state.unlocks, earned);
+		}
+	}
+}
+#endif
+
 static void RecordTrophyUnlock(TrophyState& state, int trophy_id, bool from_stat = false) {
 	const auto found = state.package->trophies.find(trophy_id);
 	if (found == state.package->trophies.end()) {
@@ -271,6 +289,9 @@ static void RecordTrophyUnlock(TrophyState& state, int trophy_id, bool from_stat
 	} else {
 		LOGF("[Trophy] recorded unlock %d: %s\n", trophy_id, found->second.name.c_str());
 	}
+#if defined(KYTY_BACHATA)
+	AnnounceInApp(state, earned);
+#endif
 	if (Config::TrophyEnabled()) {
 		for (const auto id: earned) {
 			const auto& trophy = state.package->trophies.at(id);

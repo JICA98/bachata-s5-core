@@ -19,6 +19,10 @@
 #include <magic_enum.hpp>
 #include <vector>
 
+#if defined(KYTY_BACHATA)
+#include "ps5_core.h"
+#endif
+
 namespace Libs::Audio {
 
 namespace {
@@ -554,6 +558,10 @@ bool Audio::AudioOutSetVolume(Id handle, uint32_t bitflag, const int* volume) {
 uint32_t Audio::AudioOutOutputs(OutputParam* params, uint32_t num, bool blocking) {
 	EXIT_NOT_IMPLEMENTED(num == 0 || num > OUT_PORTS_MAX);
 	EXIT_NOT_IMPLEMENTED(!AudioOutValid(params[0].handle));
+#if defined(KYTY_BACHATA)
+	// A pause stops the video clock only; holding the game's sound thread silences it as well.
+	Bachata::Ps5::WaitWhilePaused();
+#endif
 
 	const auto&                     first_port = m_out_ports[params[0].handle.GetId()];
 	std::array<bool, OUT_PORTS_MAX> paced {};

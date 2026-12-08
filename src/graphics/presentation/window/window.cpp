@@ -34,6 +34,14 @@
 #include <vulkan/vk_platform.h>
 #include <filesystem>
 
+#if defined(KYTY_BACHATA)
+#include "ps5_core.h"
+
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#endif
+
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_SIMD
 #include "stb_image.h"
@@ -764,6 +772,12 @@ void WindowContext::Run() {
 	auto               title_frames      = loop.presented_frames.load(std::memory_order_relaxed);
 
 	while (!loop.need_exit) {
+#if defined(KYTY_BACHATA)
+		// A stop can arrive before SDL accepts events.
+		if (Bachata::Ps5::StopRequested()) {
+			break;
+		}
+#endif
 		if (loop.paused.load(std::memory_order_acquire)) {
 			if (!timer.IsPaused()) {
 				timer.Pause();
@@ -813,7 +827,13 @@ static void WindowCreate(WindowContext& context) {
 	// sentinel's end-of-poll marker.
 	SDL_SetHint(SDL_HINT_POLL_SENTINEL, "0");
 #endif
-	if (!SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
+#if defined(KYTY_BACHATA)
+	// The app owns the physical controllers and sends their state as gamepad events.
+	constexpr SDL_InitFlags subsystems = SDL_INIT_VIDEO;
+#else
+	constexpr SDL_InitFlags subsystems = SDL_INIT_VIDEO | SDL_INIT_GAMEPAD;
+#endif
+	if (!SDL_InitSubSystem(subsystems)) {
 		EXIT("%s\n", SDL_GetError());
 	}
 	// Runs where SDL raises the event, before Android's pause handling can block the loop.
@@ -862,7 +882,12 @@ static void WindowCreate(WindowContext& context) {
 }
 
 uint32_t WindowContext::InitialWindowFlags(bool fullscreen) noexcept {
+#if defined(KYTY_BACHATA)
+	// SDL's dummy driver cannot present; the swapchain uses the app's own window.
+	auto flags = static_cast<uint32_t>(SDL_WINDOW_RESIZABLE);
+#else
 	auto flags = static_cast<uint32_t>(SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
+#endif
 	if (fullscreen) {
 		flags |= static_cast<uint32_t>(SDL_WINDOW_FULLSCREEN);
 	}
@@ -1009,3 +1034,55 @@ void WindowContext::UpdateTitle(uint64_t frame_num, double current_fps) {
 }
 
 } // namespace Libs::Graphics
+
+#if defined(KYTY_BACHATA)
+namespace Bachata::Ps5 {
+namespace {
+
+std::mutex              g_pause_mutex;
+std::condition_variable g_resumed;
+bool                    g_menu_open   = false;
+bool                    g_window_lost = false;
+
+// With g_pause_mutex held.
+void UpdatePause() {
+	const bool paused = g_menu_open || g_window_lost;
+	Libs::Graphics::g_window->loop.paused.store(paused, std::memory_order_release);
+	if (!paused) {
+		g_resumed.notify_all();
+	}
+}
+
+} // namespace
+
+void SetGuestPaused(bool paused) noexcept {
+	std::scoped_lock lock(g_pause_mutex);
+	if (Libs::Graphics::g_window != nullptr) {
+		g_menu_open = paused;
+		UpdatePause();
+	}
+}
+
+// What LifecycleEventWatch does in Kyty's own app; SDL's dummy driver has no such events.
+void SetWindowAvailable(bool available) noexcept {
+	std::scoped_lock lock(g_pause_mutex);
+	if (Libs::Graphics::g_window != nullptr) {
+		auto& lifecycle = Libs::Graphics::g_window->surface_lifecycle;
+		lifecycle.EnterBackground();
+		if (available) {
+			lifecycle.EnterForeground();
+		}
+		g_window_lost = !available;
+		UpdatePause();
+	}
+}
+
+void WaitWhilePaused() noexcept {
+	std::unique_lock lock(g_pause_mutex);
+	while ((g_menu_open || g_window_lost) && !StopRequested()) {
+		g_resumed.wait_for(lock, std::chrono::milliseconds(50));
+	}
+}
+
+} // namespace Bachata::Ps5
+#endif
