@@ -47,6 +47,8 @@
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+
+#include "common/fastSharedMutex.h"
 #include <string>
 #include <vector>
 

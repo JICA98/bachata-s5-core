@@ -18,6 +18,8 @@
 
 #include <memory>
 #include <shared_mutex>
+
+#include "common/fastSharedMutex.h"
 #include <vector>
 
 namespace Libs::VideoOut {
@@ -81,7 +83,7 @@ private:
 	BufferCache               m_buffer_cache;
 	TextureCache              m_texture_cache;
     BindlessTable             m_bindless_table;
-	mutable std::shared_mutex m_mapped_ranges_mutex;
+	mutable ::Common::FastSharedMutex m_mapped_ranges_mutex;
 	RangeSet                  m_mapped_ranges;
 	// LogMappedSpread (under m_mapped_ranges_mutex).
 	void     LogMappedSpread(uint64_t vaddr, uint64_t size);

@@ -32,6 +32,8 @@
 #include <mutex>
 #include <unordered_map>
 #include <shared_mutex>
+
+#include "common/fastSharedMutex.h"
 #include <memory>
 #include <span>
 #include <utility>
@@ -411,7 +413,7 @@ private:
 	std::atomic<uint64_t> m_dirty_gap_epoch {s_dirty_gap_epoch.fetch_add(1, std::memory_order_relaxed)};
 	LocalDirtyProofEpoch m_local_dirty_epoch {m_dirty_gap_epoch.load(std::memory_order_relaxed)};
 	std::atomic<uint64_t>                             m_gpu_dirty_generation {0};
-	mutable std::shared_mutex                         m_gpu_modified_mutex;
+	mutable ::Common::FastSharedMutex                   m_gpu_modified_mutex;
 	struct BackingPublication {
 		uint64_t token = 0;
 		std::vector<GuestRange> ranges;

@@ -832,7 +832,7 @@ private:
 
 	uint8_t*                     m_backing_base = nullptr;
 	uint64_t                     m_size         = 0;
-	std::shared_mutex            m_mutex;
+	::Common::FastSharedMutex      m_mutex;
 	std::map<uint64_t, MapEntry> m_maps;
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 	inline static std::atomic<uint64_t> s_next_mapping_epoch{1};
@@ -1773,7 +1773,7 @@ private:
 	}
 
 	// Shared only by queries and transient protection changes, which do not modify the maps.
-	std::shared_mutex                          m_mutex;
+	::Common::FastSharedMutex                    m_mutex;
 	std::map<uint64_t, uint64_t>               m_free;
 	std::map<uint64_t, MappedRegion>            m_mapped;
 	std::vector<std::pair<uint64_t, uint64_t>> m_owned;

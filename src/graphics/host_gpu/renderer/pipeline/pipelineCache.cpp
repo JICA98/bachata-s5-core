@@ -84,6 +84,8 @@
 #include <limits>
 #include <mutex>
 #include <shared_mutex>
+
+#include "common/fastSharedMutex.h"
 #include <optional>
 #include <span>
 #include <spirv-tools/libspirv.hpp>
@@ -2172,7 +2174,7 @@ struct PipelineCache::ProgramCache {
 	std::unordered_set<ProgramKey, ProgramKeyHash>              mesh_pass_refused;
 	std::unordered_map<ProgramKey, SourceEntry, ProgramKeyHash> programs;
 	// KYTY_GPU_FAN: the front looks entries up (shared) while the recorder inserts (exclusive).
-	mutable std::shared_mutex                                   programs_mutex;
+	mutable ::Common::FastSharedMutex                             programs_mutex;
 	// Translations of sources without an entry yet, by the key they will get.
 	std::unordered_map<ProgramKey, std::shared_ptr<TranslateJob>, ProgramKeyHash> pending_programs;
 	ProgramKey                                                  lookup_key;
