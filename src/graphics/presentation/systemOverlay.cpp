@@ -906,6 +906,8 @@ struct SystemOverlay::Impl {
 		io.LogFilename = nullptr;
 		io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
 		io.ConfigNavCursorVisibleAlways = true;
+		// At a low frame rate a short press of the D-pad must not count twice.
+		io.KeyRepeatDelay = 0.8f;
 		io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
 		io.BackendPlatformName = "Kyty system overlay input";
 		AddSystemFontFallbacks(io);
@@ -1338,11 +1340,14 @@ struct SystemOverlay::Impl {
 		const float content_width = ImGui::GetContentRegionAvail().x;
 		DrawKeyRows(snapshot, content_width);
 		if (snapshot.type != Ime::Type::Number) {
-			if (ImGui::Button(shift ? "Lower" : "Shift", {84.0f * ui_scale, button_height})) {
+			// The part after ### keeps the controller's focus on the button when its name changes.
+			if (ImGui::Button(shift ? "Lower###shift" : "Shift###shift",
+			                  {84.0f * ui_scale, button_height})) {
 				shift = !shift;
 			}
 			ImGui::SameLine();
-			if (ImGui::Button(symbol_mode ? "ABC" : "Symbols", {84.0f * ui_scale, button_height})) {
+			if (ImGui::Button(symbol_mode ? "ABC###symbols" : "Symbols###symbols",
+			                  {84.0f * ui_scale, button_height})) {
 				symbol_mode = !symbol_mode;
 			}
 			ImGui::SameLine();
