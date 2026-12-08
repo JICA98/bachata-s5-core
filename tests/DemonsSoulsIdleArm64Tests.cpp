@@ -75,6 +75,12 @@ int main() {
     Expect(code.back()==0xc3 && call.front()==0xe8,"x86 return and call opcode");
     Expect(!MakeThunk(0x10000000,0xf00000000ULL,0x1234,code),"reject out-of-range relative poll");
     Expect(!MakeThunk(0x10000000,0x10000200,0,code),"reject missing HLE trap");
+    std::array<uint8_t,WaitThunkSize> wait_code{};
+    Expect(MakeWaitThunk(0x12345678,wait_code),"wait thunk");
+    std::memcpy(&target,wait_code.data()+HleTrapImm64Offset-ThunkSaveBegin,8);
+    Expect(target==0x12345678 && wait_code.front()==0x9c && wait_code.back()==0xc3,"wait thunk trap pointer and frame");
+    Expect(!MakeWaitThunk(0,wait_code),"wait thunk rejects a missing HLE trap");
+    Expect(WaitBytes[WaitCallInSignature]==0xe8,"the wait's signature has the TSC helper call at the patched offset");
 
 #if defined(__x86_64__) && !defined(_WIN32)
     // Synthetic guest executable code, not user game bytes:
@@ -103,6 +109,17 @@ int main() {
     page[0x204]=0; page[0x205]=0xc3; // mov eax,1; ret
     __builtin___clear_cache(reinterpret_cast<char*>(page),reinterpret_cast<char*>(page+0x306));
     Expect(invoke()==1 && waits.load()==1,"work available: no yielding; original return preserved");
+    // The wait's thunk: one backoff, then the time stamp counter as the game's helper returns it.
+    Expect(MakeWaitThunk(reinterpret_cast<uint64_t>(&HostYield),wait_code),"live wait thunk");
+    std::memcpy(page+WaitThunkOffset,wait_code.data(),wait_code.size());
+    __builtin___clear_cache(reinterpret_cast<char*>(page),reinterpret_cast<char*>(page+0x306));
+    using ReadCounter=uint64_t(*)();
+    const auto read_counter=reinterpret_cast<ReadCounter>(page+WaitThunkOffset);
+    waits.store(0);
+    const uint64_t before=__builtin_ia32_rdtsc();
+    const uint64_t counter=read_counter();
+    const uint64_t after=__builtin_ia32_rdtsc();
+    Expect(waits.load()==1 && before<=counter && counter<=after,"wait thunk backs off once and returns the TSC");
     munmap(page,4096);
 #endif
     std::puts("Demon's Souls CPU-poll tests: verified signatures, guest x86 thunk, host HLE bridge semantics");

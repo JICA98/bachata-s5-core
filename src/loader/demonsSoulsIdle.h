@@ -111,4 +111,29 @@ inline bool MakeCall(uint64_t site,uint64_t cave,std::array<uint8_t,5>& result) 
  std::memcpy(result.data()+1,&d,4);
  return true;
 }
+
+// The worker's wait for work (image+0x83b640) never sleeps: PAUSE, the TSC through the helper at
+// image+0x831a40 for a two-second watchdog, then the queue counters again. A worker that has
+// nothing queued stays in it at 100% of a core. The call to the TSC helper goes to a second thunk
+// in the cave: the same host backoff as after an empty poll, then RDTSC as the helper does.
+inline constexpr uint64_t WaitSignatureOffset=0x83b6fd, WaitCallOffset=0x83b707;
+inline constexpr uint64_t WaitThunkOffset=0x80;
+inline constexpr std::array<uint8_t,24> WaitBytes{
+  0xf3,0x90,0x4e,0x8b,0xbc,0xf3,0x10,0x0e,0x00,0x00,0xe8,0x34,
+  0x63,0xff,0xff,0x4c,0x29,0xf8,0x48,0x85,0xc0,0x0f,0x8e,0x19};
+inline constexpr size_t WaitCallInSignature=WaitCallOffset-WaitSignatureOffset;
+// Thunk's state save, trap call and state restore (its bytes 17 to 80), then
+// rdtsc; shl rdx,32; or rax,rdx; ret.
+inline constexpr size_t ThunkSaveBegin=17, ThunkSaveEnd=81;
+inline constexpr std::array<uint8_t,10> WaitTail{0x0f,0x31,0x48,0xc1,0xe2,0x20,0x48,0x09,0xd0,0xc3};
+inline constexpr size_t WaitThunkSize=ThunkSaveEnd-ThunkSaveBegin+WaitTail.size();
+static_assert(Thunk[ThunkSaveBegin]==0x9c && Thunk[ThunkSaveEnd-1]==0x9d && Thunk[ThunkSaveEnd]==0xc3);
+static_assert(Thunk.size()<=WaitThunkOffset && WaitThunkOffset+WaitThunkSize<=CaveSize);
+inline bool MakeWaitThunk(uint64_t guest_trap,std::array<uint8_t,WaitThunkSize>& output) {
+ if(guest_trap==0) return false;
+ std::copy(Thunk.begin()+ThunkSaveBegin,Thunk.begin()+ThunkSaveEnd,output.begin());
+ std::memcpy(output.data()+HleTrapImm64Offset-ThunkSaveBegin,&guest_trap,8);
+ std::copy(WaitTail.begin(),WaitTail.end(),output.begin()+(ThunkSaveEnd-ThunkSaveBegin));
+ return true;
+}
 } } // namespace Loader::DemonsSoulsIdle

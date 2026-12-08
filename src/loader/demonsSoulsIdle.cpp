@@ -24,8 +24,8 @@
 
 namespace Loader::DemonsSoulsIdle {
 namespace {
-uint64_t g_cave=0,g_site=0,g_geometry_site=0;
-std::array<uint8_t,5> g_installed{};
+uint64_t g_cave=0,g_site=0,g_geometry_site=0,g_wait_site=0;
+std::array<uint8_t,5> g_installed{},g_wait_installed{};
 std::atomic_uint64_t g_idle_sleeps{0};
 
 // The trap is an x86 guest function on ARM64 thanks to GuestHost::AddressOf;
@@ -285,6 +285,20 @@ void Install(Program* program) {
         return;
     }
     std::memcpy(reinterpret_cast<void*>(cave),code.data(),code.size());
+    // The wait's thunk is written with the poll's, before the cave loses write access.
+    const uint64_t waitSignature=program->base_vaddr+WaitSignatureOffset;
+    const uint64_t waitSite=program->base_vaddr+WaitCallOffset;
+    std::array<uint8_t,WaitThunkSize> waitCode{};
+    std::array<uint8_t,5> waitCall{};
+    const char* waitChoice=std::getenv("KYTY_DS_WAIT_BACKOFF");
+    const bool patchWait=!(waitChoice && waitChoice[0]=='0' && waitChoice[1]=='\0') &&
+        Libs::Graphics::HostMemoryRangeIsReadable(waitSignature,WaitBytes.size()) &&
+        std::memcmp(reinterpret_cast<const void*>(waitSignature),WaitBytes.data(),WaitBytes.size())==0 &&
+        MakeWaitThunk(guestTrap,waitCode) && MakeCall(waitSite,cave+WaitThunkOffset,waitCall);
+    if (patchWait) {
+        std::memcpy(reinterpret_cast<void*>(cave+WaitThunkOffset),waitCode.data(),waitCode.size());
+        (void)Common::VirtualMemory::FlushInstructionCache(cave+WaitThunkOffset,waitCode.size());
+    }
     if (!Common::VirtualMemory::FlushInstructionCache(cave,code.size()) ||
         !Libs::LibKernel::Memory::ProtectGuestMemory(
             cave,CaveSize,Common::VirtualMemory::Mode::ExecuteRead,nullptr)) {
@@ -304,6 +318,20 @@ void Install(Program* program) {
     g_cave=cave;
     g_site=site;
     g_installed=patched;
+    if (patchWait) {
+        std::memcpy(reinterpret_cast<void*>(waitSite),waitCall.data(),waitCall.size());
+        if (Common::VirtualMemory::FlushInstructionCache(waitSite,waitCall.size())) {
+            g_wait_site=waitSite;
+            g_wait_installed=waitCall;
+            Note("installed: the worker's wait for work sleeps between its checks");
+        } else {
+            std::memcpy(reinterpret_cast<void*>(waitSite),WaitBytes.data()+WaitCallInSignature,waitCall.size());
+            (void)Common::VirtualMemory::FlushInstructionCache(waitSite,waitCall.size());
+            Note("wait for work: instruction cache flush failed, original call restored");
+        }
+    } else {
+        Note("wait for work: left as it is (switched off or another executable)");
+    }
     Note("installed: verified Bluepoint BPE poll, original poll preserved; adaptive FEX HLE empty-job backoff 50-800 us");
 }
 
@@ -321,6 +349,13 @@ void Clear() {
         g_geometry_site = 0;
     }
     if(!g_cave) return;
+    if(g_wait_site) {
+        if(std::memcmp(reinterpret_cast<const void*>(g_wait_site),g_wait_installed.data(),g_wait_installed.size())==0) {
+            std::memcpy(reinterpret_cast<void*>(g_wait_site),WaitBytes.data()+WaitCallInSignature,g_wait_installed.size());
+            Common::VirtualMemory::FlushInstructionCache(g_wait_site,g_wait_installed.size());
+        }
+        g_wait_site=0;
+    }
     const auto active=std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(g_site),g_installed.size());
     if(std::ranges::equal(active,g_installed)) {
         std::memcpy(reinterpret_cast<void*>(g_site),CallBytes.data(),g_installed.size());
