@@ -145,6 +145,16 @@ size_t ResourceMemo::SlotsStartValue() {
 	return std::clamp<size_t>(slots, 1, 1024);
 }
 
+// The entries of one shader's exact memo: eight, or KYTY_SRT_EXACT_SLOTS (8..the memo's limit). A hit
+// still compares every value its walk read, so more entries change the cost, never the result.
+size_t ResourceMemo::ExactSlots() {
+	static const size_t slots = [] {
+		const char* value = std::getenv("KYTY_SRT_EXACT_SLOTS");
+		return value != nullptr ? static_cast<size_t>(std::strtoul(value, nullptr, 10)) : size_t {8};
+	}();
+	return std::min(std::max<size_t>(slots, 8), std::max<size_t>(MaxEntries(), 1));
+}
+
 void ResourceMemo::SetSlots(size_t slots) {
 	g_max_entries.store(std::clamp<size_t>(slots, 1, 1024), std::memory_order_relaxed);
 }
@@ -301,7 +311,7 @@ uint32_t ResourceMemo::Victim() {
 		for (uint32_t i = 0; i < m_entries.size(); ++i)
 			if (m_entries[i].key.empty()) return i;
 	}
-	if (m_entries.size() < (m_exact ? std::min<size_t>(8, MaxEntries()) : MaxEntries())) {
+	if (m_entries.size() < (m_exact ? ExactSlots() : MaxEntries())) {
 		m_entries.emplace_back();
 		return static_cast<uint32_t>(m_entries.size() - 1u);
 	}
@@ -643,7 +653,7 @@ bool ResourceMemo::Materialize(const ResourcePlan& plan, const SrtRuntime& runti
 			Bump(g_uncached);
 			return MaterializeResources(plan, runtime, snapshot, specialization);
 		}
-		const bool full = m_index.size() >= std::min<size_t>(8, MaxEntries());
+		const bool full = m_index.size() >= ExactSlots();
 		if (exact && m_exact_admission.RequireRepeat(true, full) &&
 		    !m_exact_admission.Observe(m_hash)) {
 			if (local_exact && !full) ::Common::UfcPureSrtStats::ColdSkip();

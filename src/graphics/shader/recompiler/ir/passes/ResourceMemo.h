@@ -59,6 +59,8 @@ public:
 	static bool  Enabled();
 	// Results kept per source: KYTY_SRT_MEMO_SLOTS (default 256), SetSlots (1..1024) overrides.
 	static size_t SlotsStartValue();
+	// Entries of one exact memo (KYTY_SRT_EXACT_SLOTS, default 8).
+	static size_t ExactSlots();
 	static void   SetSlots(size_t slots);
 	// KYTY_SRT_MEMO_REBASE (default on; live knob memo_rebase): key only on user-data words
 	// that reach addresses or branches, and patch base addresses on a hit.
