@@ -210,6 +210,7 @@ public:
 	// Globally unique proof epoch, invalidated by every dirty-range expansion.
 	[[nodiscard]] uint64_t DirtyTopologyEpoch() const { return m_dirty_gap_epoch.load(std::memory_order_acquire); }
 	[[nodiscard]] static bool LocalDirtyProofEnabled();
+	[[nodiscard]] static bool LocalDirtyGapEnabled();
     [[nodiscard]] bool NeverTouchedForSrt(uint64_t address,uint64_t bytes) const {
         return UntouchedSrtRegions::Enabled() && m_untouched_srt.NeverTouched(address,bytes);
     }

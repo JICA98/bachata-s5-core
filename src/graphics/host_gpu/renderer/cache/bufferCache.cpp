@@ -845,6 +845,17 @@ bool ExactWriterTicksEnabled() {
 }
 } // namespace
 
+// The gap cache of HasGpuDirtyBytes uses region epochs (with KYTY_DS_LOOKUP_FAST=1; KYTY_DS_DIRTY_GAP_LOCAL=0
+// returns to the one epoch for all memory).
+bool BufferCache::LocalDirtyGapEnabled() {
+    static const bool enabled = [] {
+        const char* fast = std::getenv("KYTY_DS_LOOKUP_FAST");
+        const char* v = std::getenv("KYTY_DS_DIRTY_GAP_LOCAL");
+        return fast && fast[0] == '1' && fast[1] == '\0' && !(v && v[0] == '0' && v[1] == '\0');
+    }();
+    return enabled;
+}
+
 bool BufferCache::LocalDirtyProofEnabled() {
     static const bool enabled = [] {
         const char* v = std::getenv("KYTY_DS_SRT_LOCAL_DIRTY_EPOCH");
@@ -3313,7 +3324,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 			if (m_gpu_modified_ranges.AddIfChanged(vaddr, size)) {
                 if(UntouchedSrtRegions::Enabled())m_untouched_srt.Mark(vaddr,size);
 				const auto epoch = s_dirty_gap_epoch.fetch_add(1, std::memory_order_relaxed);
-				if (LocalDirtyProofEnabled()) m_local_dirty_epoch.Expand(vaddr, size, epoch);
+				if (LocalDirtyProofEnabled() || LocalDirtyGapEnabled()) m_local_dirty_epoch.Expand(vaddr, size, epoch);
 				m_dirty_gap_epoch = epoch;
 			}
 			m_gpu_dirty_generation.fetch_add(1, std::memory_order_release);
@@ -3549,12 +3560,26 @@ bool BufferCache::HasGpuDirtyBytes(uint64_t vaddr, uint64_t size) {
 	struct Gap { uint64_t begin = 0, end = 0, epoch = 0; };
 	thread_local Gap gaps[64] {};
 	auto& gap = gaps[((vaddr >> 16u) ^ (vaddr >> 30u)) & 63u];
-	if (gap.epoch == m_dirty_gap_epoch.load(std::memory_order_acquire) && gap.begin <= vaddr && vaddr + size <= gap.end)
+	// A frame adds dirty bytes thousands of times, and each addition used to empty the whole cache.
+	// A request inside one 64 KiB region follows that region's epoch instead: additions that do
+	// not touch the region leave its proof valid. The cached gap is cut to the region, because
+	// only additions that overlap the region change its epoch.
+	constexpr uint64_t kRegion = uint64_t {1} << LocalDirtyProofEpoch::RegionShift;
+	const uint64_t     region  = vaddr & ~(kRegion - 1);
+	const bool         local   = LocalDirtyGapEnabled() && size <= kRegion - (vaddr - region);
+	const auto         current = [&] {
+		return local ? m_local_dirty_epoch.ForPage(vaddr) : m_dirty_gap_epoch.load(std::memory_order_acquire);
+	};
+	if (gap.epoch == current() && gap.begin <= vaddr && vaddr + size <= gap.end)
 		return false;
 	const std::shared_lock lock(m_gpu_modified_mutex);
 	uint64_t begin = 0, end = 0;
 	if (!m_gpu_modified_ranges.TryGetCleanGap(vaddr, size, begin, end)) return true;
-	gap = {begin, end, m_dirty_gap_epoch.load(std::memory_order_relaxed)};
+	if (local) {
+		begin = std::max(begin, region);
+		end   = std::min(end, region + kRegion);
+	}
+	gap = {begin, end, current()};
 	return false;
 }
 
