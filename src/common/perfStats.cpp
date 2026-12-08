@@ -272,6 +272,7 @@ void ObserveInput() {
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <thread>
+#include <dlfcn.h>
 #include <ucontext.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -295,6 +296,7 @@ constexpr int      kProfileDumpSeconds = 5;
 constexpr size_t   kTopEntries         = 80;
 constexpr int      kWallTag            = 0x57a11;
 constexpr size_t   kWallStackFrames    = 8;
+constexpr size_t   kGuestFrames        = 4;
 
 struct Sample {
 	std::atomic<uint64_t> seq {0};
@@ -303,6 +305,8 @@ struct Sample {
 	uint32_t              weight = 1; // expirations covered: CPU-time timers only fire on scheduler ticks
 	bool                  wall   = false; // from a wall-clock timer (SampleThisThreadWallClock)
 	uint64_t              frames[kMaxFrames] {};
+	uint32_t              guest_depth = 0;
+	uint64_t              guest[kGuestFrames] {}; // guest return addresses, innermost first
 };
 
 std::array<Sample, kRingSize> g_ring {};
@@ -352,6 +356,25 @@ void OnSample(int /*sig*/, siginfo_t* info, void* context) {
 		fp                = record[0];
 	}
 	s.depth = depth;
+	uint32_t guest_depth = 0;
+#if defined(__aarch64__)
+	// In translated code x9 holds the guest's frame pointer (the translator's fixed register map), so
+	// its chain names the guest callers. Elsewhere x9 is a scratch value: the reads are checked, and
+	// the report uses the chain only for samples whose leaf is translated code.
+	uint64_t guest_fp = uc->uc_mcontext.regs[9];
+	while (guest_depth < kGuestFrames && guest_fp > 0x10000 && (guest_fp & 7) == 0) {
+		uint64_t record[2] {};
+		if (!ReadFrameRecord(guest_fp, record) || record[1] == 0) {
+			break;
+		}
+		s.guest[guest_depth++] = record[1];
+		if (record[0] <= guest_fp) {
+			break;
+		}
+		guest_fp = record[0];
+	}
+#endif
+	s.guest_depth = guest_depth;
 	s.seq.store(index + 1, std::memory_order_release);
 	errno = saved_errno;
 }
@@ -513,10 +536,24 @@ void Emit(const std::string& line) {
 }
 
 const char* Category(const std::string& module) {
-	if (module == "[anon-exec]") {
+	// The translator names its code mappings ("[anon:FEXMemJIT]").
+	if (module == "[anon-exec]" || module.find("JIT") != std::string::npos) {
 		return "jit";
 	}
-	if (module.find("libmain") != std::string::npos || module.find("kyty") != std::string::npos) {
+	// This library, whatever the host application calls it.
+	static const std::string self = [] {
+		Dl_info info {};
+		std::string name;
+		if (dladdr(reinterpret_cast<const void*>(&Category), &info) != 0 && info.dli_fname != nullptr) {
+			name = info.dli_fname;
+			if (const auto slash = name.rfind('/'); slash != std::string::npos) {
+				name = name.substr(slash + 1);
+			}
+		}
+		return name;
+	}();
+	if (module.find("libmain") != std::string::npos || module.find("kyty") != std::string::npos ||
+	    (!self.empty() && module == self)) {
 		return "kyty";
 	}
 	if (module.find("vulkan") != std::string::npos || module.find("adreno") != std::string::npos ||
@@ -558,6 +595,7 @@ struct Profile {
 	std::unordered_map<uint32_t, uint64_t> hle;       // HLE id -> calls
 	std::map<std::string, uint64_t>        wall;      // wall-clock samples: leaf + kyty frames
 	std::map<std::string, uint64_t>        stacks;    // CPU samples: leaf + kyty frames
+	std::map<std::string, uint64_t>        guest;     // translated-code samples: thread name + guest callers
 	uint64_t                               wall_total = 0;
 	uint64_t                               total = 0;
 };
@@ -607,6 +645,10 @@ void DumpProfile(const Profile& profile, Symbolizer& symbolizer, int seconds) {
 	for (const auto& [stack, n]: Top(profile.stacks, stack_entries)) {
 		std::fprintf(out, "%llu %s\n", static_cast<unsigned long long>(n), stack.c_str());
 	}
+	std::fprintf(out, "## guest-callers (translated code: thread, guest return addresses innermost first)\n");
+	for (const auto& [stack, n]: Top(profile.guest, stack_entries)) {
+		std::fprintf(out, "%llu %s\n", static_cast<unsigned long long>(n), stack.c_str());
+	}
 	std::fprintf(out, "## wall-stacks (%llu wall-clock samples of 1 ms: leaf <- kyty callers)\n",
 	             static_cast<unsigned long long>(profile.wall_total));
 	for (const auto& [stack, n]: Top(profile.wall, stack_entries)) {
@@ -628,6 +670,7 @@ void Reporter() {
 	int          seconds      = 0;
 	auto         last_time    = std::chrono::steady_clock::now();
 	std::unordered_map<int, std::string> wall_names;
+	std::unordered_map<int, std::string> guest_names;
 
 	for (;;) {
 		timers.Sync();
@@ -670,6 +713,19 @@ void Reporter() {
 				continue;
 			}
 			profile.stacks[stack_of({})] += w;
+			if (std::strcmp(Category(symbolizer.Module(pc)), "jit") == 0) {
+				auto& guest_name = guest_names[s.tid];
+				if (guest_name.empty()) {
+					guest_name = ThreadName(s.tid) + ":";
+				}
+				std::string chain = guest_name;
+				for (uint32_t i = 0; i < s.guest_depth; i++) {
+					char item[24];
+					std::snprintf(item, sizeof(item), " %llx", static_cast<unsigned long long>(s.guest[i]));
+					chain += item;
+				}
+				profile.guest[chain] += w;
+			}
 			window.per_thread[s.tid] += w;
 			window.per_category[Category(symbolizer.Module(pc))] += w;
 			window.total += w;
