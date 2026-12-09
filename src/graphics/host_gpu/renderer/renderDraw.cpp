@@ -6489,7 +6489,12 @@ void RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
 // --gpu-indirect: why a packet keeps the CPU path (nullptr if it does not). Decided from registers
 // alone: nothing is recorded and no guest memory is read before it.
 static const char* IndirectDrawUnsupported(RenderContext& context, const CommandBuffer& buffer, const IndirectDrawArgs& args) {
-	constexpr uint64_t MaxIndexBytes = 64ull * 1024 * 1024;
+	// KYTY_GPU_INDIRECT_INDEX_MB raises the largest index buffer that a GPU indirect draw may bind (trial).
+	static const uint64_t MaxIndexBytes = [] {
+		const char* value = std::getenv("KYTY_GPU_INDIRECT_INDEX_MB");
+		const uint64_t mb = value != nullptr ? std::strtoull(value, nullptr, 10) : 0;
+		return std::max<uint64_t>(mb, 64) * 1024 * 1024;
+	}();
 	if (!buffer.GetGraphics().optional_features.gpu_indirect_draws) {
 		return "device lacks shaderDrawParameters or drawIndirectFirstInstance";
 	}
