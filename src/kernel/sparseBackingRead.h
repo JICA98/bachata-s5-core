@@ -30,6 +30,9 @@ inline bool Read(int fd, uint8_t* output, uint64_t offset, uint64_t bytes, uint6
     if (output == nullptr || fd < 0 || offset > file_size || bytes > file_size - offset)
         return false;
     const auto end = offset + bytes;
+    // The two seeks only spare the copy of a hole. For a small read they cost more than
+    // they save: a read of a hole returns zeros and allocates nothing.
+    if (bytes <= 64 * 1024) return ReadAt(fd, output, offset, bytes);
 #if defined(SEEK_DATA) && defined(SEEK_HOLE)
     while (offset < end) {
         off_t data;

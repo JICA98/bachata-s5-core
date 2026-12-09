@@ -65,6 +65,34 @@ namespace Libs::Graphics {
 static thread_local CommandProcessor* g_current_processor = nullptr;
 static thread_local Pm4Execution*     g_current_execution = nullptr;
 static thread_local bool              g_gpu_thread        = false;
+#if defined(__aarch64__)
+// IsGpuThread() runs for every guest memory read of the renderer. In a library loaded at run time a
+// thread-local costs a call into the dynamic linker, so the GPU threads are also known by their
+// thread pointer: the test is then a register read and at most four compares.
+static std::atomic<uintptr_t> g_gpu_thread_pointers[4] {};
+static std::atomic<bool>      g_gpu_thread_overflow {false};
+static uintptr_t ThreadPointer() noexcept {
+	return reinterpret_cast<uintptr_t>(__builtin_thread_pointer());
+}
+static void NoteGpuThreadPointer(bool add) noexcept {
+	const auto self = ThreadPointer();
+	for (auto& slot: g_gpu_thread_pointers) {
+		if (slot.load(std::memory_order_relaxed) == self) {
+			if (!add) slot.store(0, std::memory_order_relaxed);
+			return;
+		}
+	}
+	if (!add) return;
+	for (auto& slot: g_gpu_thread_pointers) {
+		uintptr_t expected = 0;
+		if (slot.compare_exchange_strong(expected, self)) return;
+	}
+	// More GPU threads than slots: the thread-local decides for the others.
+	g_gpu_thread_overflow.store(true, std::memory_order_relaxed);
+}
+#else
+static void NoteGpuThreadPointer(bool /*add*/) noexcept {}
+#endif
 static thread_local GuestGpu*         g_gpu_state         = nullptr;
 
 struct DrawIndirectArgs {
@@ -821,6 +849,7 @@ void GuestGpu::ThreadRun(void* data) {
 	EXIT_IF(gpu == nullptr);
 	KYTY_PROFILER_THREAD("Thread_Gpu");
 	g_gpu_thread = true;
+	NoteGpuThreadPointer(true);
 	g_gpu_state  = gpu;
 	Common::PerfStats::SetGpuThread();
 	Common::PerfStats::SampleThisThreadWallClock();
@@ -914,6 +943,7 @@ void GuestGpu::ThreadRun(void* data) {
 			gpu->m_gfx_cp->BufferWait();
 			g_gpu_state  = nullptr;
 			g_gpu_thread = false;
+			NoteGpuThreadPointer(false);
 			return;
 		}
 
@@ -2387,11 +2417,22 @@ void CommandProcessor::SynchronizeGpu() {
 }
 
 bool GuestGpu::IsGpuThread() noexcept {
+#if defined(__aarch64__)
+	const auto self = ThreadPointer();
+	for (const auto& slot: g_gpu_thread_pointers) {
+		if (slot.load(std::memory_order_relaxed) == self) {
+			return true;
+		}
+	}
+	return g_gpu_thread_overflow.load(std::memory_order_relaxed) && g_gpu_thread;
+#else
 	return g_gpu_thread;
+#endif
 }
 
 void GuestGpu::MarkGpuHelperThread() noexcept {
 	g_gpu_thread = true;
+	NoteGpuThreadPointer(true);
 	Common::PerfStats::SetGpuThread();
 }
 

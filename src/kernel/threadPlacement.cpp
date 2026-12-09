@@ -30,7 +30,7 @@ constexpr int     kHint      = 2;
 constexpr int     kExclusive = 4;
 constexpr int     kSplit     = 8;
 constexpr int     kMaxCpus   = 64;
-constexpr int64_t kPollNs    = 1'000'000'000;
+constexpr int64_t kPollNs    = 4'000'000'000;
 // ADPF target: a 30 fps frame. Astro Bot gameplay runs slower, so every report asks for more.
 constexpr int64_t kHintTargetNs = 33'333'333;
 
