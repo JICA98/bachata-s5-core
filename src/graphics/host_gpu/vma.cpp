@@ -166,9 +166,13 @@ uint64_t GraphicContext::UpdateMemoryBudget() {
 	memory_budget_effective =
 	    GpuBudget::Effective(memory_budget_configured, totals.usage,
 	                         memory_budget_ext_enabled ? totals.budget : 0, available);
+	// PPSA01341 shows the same pattern on a 12 GB device: at about 850 MiB of free memory the budget
+	// jumped back to the configured 4 GiB every other second, usage followed it up, and the system
+	// ended the process for low memory while a level loaded.
 	static const bool gt_title = [] {
         std::string title;
-        return Loader::SystemContentParamSfoGetString("TITLE_ID", &title) && title == "PPSA24156";
+        return Loader::SystemContentParamSfoGetString("TITLE_ID", &title) &&
+               (title == "PPSA24156" || title == "PPSA01341");
     }();
     if (gt_title) {
         memory_budget_effective = GpuBudget::StabilizeGtBudget(
