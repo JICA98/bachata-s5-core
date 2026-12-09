@@ -75,6 +75,8 @@
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <chrono>
+#include <thread>
 #include "kernel/sparseBackingRead.h"
 #endif
 
@@ -796,6 +798,14 @@ private:
 	                            uint64_t size);
 	static void AddFreeRange(std::map<uint64_t, uint64_t>& ranges, uint64_t start, uint64_t size);
 	void        ReclaimAutomatic(uint64_t start, uint64_t size);
+public:
+	void CopyFreeRanges(std::map<uint64_t, uint64_t>* direct, std::map<uint64_t, uint64_t>* automatic) {
+		Common::LockGuard lock(m_mutex);
+		*direct    = m_free;
+		*automatic = m_automatic_free;
+	}
+
+private:
 
 	std::map<uint64_t, AllocatedBlock> m_physical;
 	std::map<uint64_t, uint64_t>       m_free;
@@ -3878,9 +3888,52 @@ int AllocateDirectMemory(int64_t search_start, int64_t search_end, size_t len, s
 	return OK;
 }
 
+// KYTY_MEM_REPORT=1: every 20 s, how much of the backing file holds pages and how much of that lies in
+// ranges the allocator considers free (pages the host keeps although the game gave them back).
+static void StartBackingReport() {
+	static std::once_flag once;
+	std::call_once(once, [] {
+		const char* value = std::getenv("KYTY_MEM_REPORT");
+		if (value == nullptr || value[0] != '1') {
+			return;
+		}
+		std::thread([] {
+			for (;;) {
+				std::this_thread::sleep_for(std::chrono::seconds(20));
+				std::map<uint64_t, uint64_t> direct, automatic;
+				g_physical_memory->CopyFreeRanges(&direct, &automatic);
+				const auto extents = g_guest_address_space->DataExtents();
+				const auto inside  = [](const std::map<uint64_t, uint64_t>& ranges, uint64_t start, uint64_t size) {
+					uint64_t total = 0;
+					for (const auto& [free_start, free_size]: ranges) {
+						const auto lo = std::max(start, free_start);
+						const auto hi = std::min(start + size, free_start + free_size);
+						total += hi > lo ? hi - lo : 0;
+					}
+					return total;
+				};
+				uint64_t data = 0, in_direct = 0, in_automatic = 0, free_direct = 0, free_automatic = 0;
+				for (const auto& [start, size]: extents) {
+					data         += size;
+					in_direct    += inside(direct, start, size);
+					in_automatic += inside(automatic, start, size);
+				}
+				for (const auto& range: direct) free_direct += range.second;
+				for (const auto& range: automatic) free_automatic += range.second;
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "[MEM_REPORT] backing data={} MiB extents={} | free direct={} MiB holding {} MiB | "
+				    "free automatic={} MiB holding {} MiB | flexible part={} MiB\n",
+				    data >> 20u, extents.size(), free_direct >> 20u, in_direct >> 20u, free_automatic >> 20u,
+				    in_automatic >> 20u, g_flexible_memory_size >> 20u));
+			}
+		}).detach();
+	});
+}
+
 int KYTY_SYSV_ABI KernelAllocateDirectMemory(int64_t search_start, int64_t search_end, size_t len,
                                              size_t alignment, int memory_type,
                                              int64_t* phys_addr_out) {
+	StartBackingReport();
 	PRINT_NAME();
 	return AllocateDirectMemory(search_start, search_end, len, alignment, memory_type,
 	                            phys_addr_out);

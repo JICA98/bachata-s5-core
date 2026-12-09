@@ -180,6 +180,27 @@ public:
 	}
 
 	[[nodiscard]] uint64_t GetBackingSize() const { return m_size; }
+	// Extents of the backing file that hold pages (in memory or in swap), for the usage report.
+	[[nodiscard]] std::vector<std::pair<uint64_t, uint64_t>> DataExtents() const {
+		std::vector<std::pair<uint64_t, uint64_t>> out;
+		if (m_fd < 0) {
+			return out;
+		}
+		off_t pos = 0;
+		while (static_cast<uint64_t>(pos) < m_size) {
+			const off_t data = lseek(m_fd, pos, SEEK_DATA);
+			if (data < 0) {
+				break;
+			}
+			off_t hole = lseek(m_fd, data, SEEK_HOLE);
+			if (hole < 0) {
+				hole = static_cast<off_t>(m_size);
+			}
+			out.emplace_back(static_cast<uint64_t>(data), static_cast<uint64_t>(hole - data));
+			pos = hole;
+		}
+		return out;
+	}
     [[nodiscard]] uint64_t MappingEpoch() {
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
         const std::shared_lock lock(m_mutex);
@@ -898,6 +919,7 @@ public:
 	[[nodiscard]] uint64_t GetGranularity() const { return m_granularity; }
 	[[nodiscard]] uint64_t GetBackingBase() const { return m_backing->GetBackingBase(); }
 	[[nodiscard]] uint64_t GetBackingSize() const { return m_backing->GetBackingSize(); }
+	[[nodiscard]] auto DataExtents() const { return m_backing->DataExtents(); }
     [[nodiscard]] uint64_t BackingMappingEpoch() { return m_backing->MappingEpoch(); }
 
 
