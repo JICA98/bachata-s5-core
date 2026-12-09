@@ -1939,9 +1939,14 @@ bool TextureCache::UploadChangedLayers(ImageId id) {
 	const auto&        info    = image.info;
 	const auto         binding = UploadBinding(image);
 	const auto         layers  = info.resources.layers;
+	// A depth array that the game only samples (baked shadows) uploads like a colour array when its
+	// texels need no conversion on the way.
+	const bool layer_uploads =
+	    info.IsDepth() ? binding == BindingType::DepthTarget && !image.usage.render_target &&
+	                         DepthAspectTransferBytes(info.pixel_format) == info.bytes_per_block
+	                   : binding == BindingType::Texture || binding == BindingType::Storage;
 	if (info.data.size < kLargeArray || layers < 2 || image.HostLevel() != 0 || image.depth_id || image.scaled ||
-	    image.IsBufferModified() || !image.kept_gpu_layers.empty() || info.IsDepth() ||
-	    (binding != BindingType::Texture && binding != BindingType::Storage) ||
+	    image.IsBufferModified() || !image.kept_gpu_layers.empty() || !layer_uploads ||
 	    !info.Layers(0, 1) || m_buffer_cache.IsRegionGpuModified(info.data.address, info.data.size)) {
 		if (image.HostLayers() != layers) {
 			SetHostPart(id, 0, layers);
@@ -4501,7 +4506,26 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 				}
 			}
 		}
-		// Complete unmaps, unsupported layouts or CPU-only images retain the
+		// A game that streams a large array maps and unmaps single layers of it. Freeing the image for
+		// that creates and uploads the whole array again each time (hundreds of MiB); keep it and let
+		// the next use upload the layers whose bytes changed.
+		if (keep_layers && !owner->IsGpuModified() && !owner->IsBufferModified() && !owner->depth_id &&
+		    owner->stencil_ids.empty() && owner->kept_gpu_layers.empty() && !owner->scaled &&
+		    info.data.size >= kLargeArray && layers >= 2 && !info.IsVolume() && owner->HostLevel() == 0 &&
+		    (address > info.data.address || address + size < info.data.End())) {
+			// As for a freed image, give up the page watches: the remapped pages come back without
+			// protection, and the next upload starts the watch again.
+			owner->MarkCpuDirty();
+			UntrackImage(id);
+			static std::atomic<uint32_t> kept {0};
+			if (kept.fetch_add(1, std::memory_order_relaxed) < 8) {
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "TextureCache: kept the {} MiB array at 0x{:x} over an unmap of {} KiB at 0x{:x}\n",
+				    info.data.size >> 20u, info.data.address, size >> 10u, address));
+			}
+			continue;
+		}
+		// Complete unmaps, unsupported layouts or other CPU-only images retain the
 		// original conservative whole-image invalidation behavior.
 		FreeImage(id);
 	}
