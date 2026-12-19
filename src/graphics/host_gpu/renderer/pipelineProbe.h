@@ -1,6 +1,8 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINEPROBE_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINEPROBE_H_
 
+#include "common/fastTls.h"
+#include "common/perfStats.h"
 #include <cstddef>
 #include <cstdint>
 
@@ -125,18 +127,34 @@ void OnDrain(Drain cause);
 void OnWaitRegMemBlocked();
 
 // Live register block accesses (CommandBuffer::GetRegisters/GetUserConfig/GetShaders) while a
-// record phase is open on this thread.
-inline thread_local int t_record_depth = 0;
+// record phase is open on this thread. Fast-gated on PerfStats::Enabled() so normal draws never
+// touch TLS or dynamic TLSDESC.
+struct RecordDepthTag {};
+inline int& RecordDepthSlot() noexcept {
+	return Common::FastTls::Slot<int, RecordDepthTag>::Get();
+}
 class ScopedRecordPhase {
 public:
-	ScopedRecordPhase() { t_record_depth++; }
-	~ScopedRecordPhase() { t_record_depth--; }
+	ScopedRecordPhase() noexcept {
+		if (__builtin_expect(Common::PerfStats::Enabled(), 0)) {
+			m_active = true;
+			RecordDepthSlot()++;
+		}
+	}
+	~ScopedRecordPhase() noexcept {
+		if (__builtin_expect(m_active, 0)) {
+			RecordDepthSlot()--;
+		}
+	}
 	ScopedRecordPhase(const ScopedRecordPhase&)            = delete;
 	ScopedRecordPhase& operator=(const ScopedRecordPhase&) = delete;
+
+private:
+	bool m_active = false;
 };
 void CountRegisterBlockAccess();
-inline void OnRegisterBlockAccess() {
-	if (t_record_depth > 0) {
+inline void OnRegisterBlockAccess() noexcept {
+	if (__builtin_expect(Common::PerfStats::Enabled(), 0) && RecordDepthSlot() > 0) {
 		CountRegisterBlockAccess();
 	}
 }

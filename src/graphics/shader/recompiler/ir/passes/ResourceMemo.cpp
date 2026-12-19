@@ -35,6 +35,7 @@ std::atomic<uint64_t> g_rebase_fail {0}; // hits that could not be rebased: walk
 std::atomic<bool>     g_rebase {true};
 std::atomic<uint64_t> g_admission_skips{0}, g_cooldown_skips{0}, g_cooldown_hits{0};
 std::atomic<uint64_t> g_retained{0};
+std::atomic<uint64_t> g_stale_refused{0}, g_stale_diff{0}, g_stale_bktfull{0};
 
 // KYTY_SRT_MEMO_TRACE: per differing key word (user data 0..63, 64 = shader base, 65 = dispatch
 // inputs, 66 = user-data size) how many misses differed there from the closest entry.
@@ -236,7 +237,7 @@ size_t ResourceMemo::SlotsStartValue() {
 		const char* value = std::getenv("KYTY_SRT_MEMO_SLOTS");
 		return value != nullptr ? static_cast<size_t>(std::strtoul(value, nullptr, 10)) : size_t {256};
 	}();
-	return std::clamp<size_t>(slots, 1, 1024);
+	return std::clamp<size_t>(slots, 1, 4096);
 }
 
 // The entries of one shader's exact memo: eight, or KYTY_SRT_EXACT_SLOTS (8..the memo's limit). A hit
@@ -250,7 +251,7 @@ size_t ResourceMemo::ExactSlots() {
 }
 
 void ResourceMemo::SetSlots(size_t slots) {
-	g_max_entries.store(std::clamp<size_t>(slots, 1, 1024), std::memory_order_relaxed);
+	g_max_entries.store(std::clamp<size_t>(slots, 1, 4096), std::memory_order_relaxed);
 }
 
 void ResourceMemo::SetRebase(bool enabled) {
@@ -273,7 +274,10 @@ ResourceMemo::Stats ResourceMemo::TakeStats() {
 	        .admission_skips = g_admission_skips.exchange(0, std::memory_order_relaxed),
 	        .cooldown_skips = g_cooldown_skips.exchange(0, std::memory_order_relaxed),
 	        .cooldown_hits = g_cooldown_hits.exchange(0, std::memory_order_relaxed),
-	        .retained = g_retained.exchange(0, std::memory_order_relaxed)};
+	        .retained = g_retained.exchange(0, std::memory_order_relaxed),
+	        .stale_refused = g_stale_refused.exchange(0, std::memory_order_relaxed),
+	        .stale_diff = g_stale_diff.exchange(0, std::memory_order_relaxed),
+	        .stale_bktfull = g_stale_bktfull.exchange(0, std::memory_order_relaxed)};
 }
 
 std::string ResourceMemo::TakeMissReport() {
@@ -400,10 +404,13 @@ void ResourceMemo::BuildKey(const SrtRuntime& runtime) {
 
 uint32_t ResourceMemo::Victim() {
 	// Exact-mode invalidated entries keep their reusable vector capacity.
-	// Fill a vacant slot before evicting a live entry.
+	// Pop a vacant slot in O(1) before growing or evicting a live entry.
 	if (m_exact) {
-		for (uint32_t i = 0; i < m_entries.size(); ++i)
-			if (m_entries[i].key.empty()) return i;
+		while (!m_free_slots.empty()) {
+			const uint32_t idx = m_free_slots.back();
+			m_free_slots.pop_back();
+			if (idx < m_entries.size() && m_entries[idx].key.empty()) return idx;
+		}
 	}
 	if (m_entries.size() < (m_exact ? ExactSlots() : MaxEntries())) {
 		m_entries.emplace_back();
@@ -424,17 +431,108 @@ uint32_t ResourceMemo::Victim() {
 	}
 }
 
+void ResourceMemo::BucketPromote(HashBucket& bucket, uint32_t slot) noexcept {
+	for (uint8_t i = 0; i < bucket.count; ++i) {
+		if (bucket.slots[i] == slot) {
+			if (i == 0) return;
+			for (uint8_t j = i; j > 0; --j) {
+				bucket.slots[j] = bucket.slots[j - 1u];
+			}
+			bucket.slots[0] = slot;
+			return;
+		}
+	}
+}
+
+void ResourceMemo::BucketInsert(uint64_t hash, uint32_t slot) {
+	if (const auto found = m_index.find(hash);
+	    found != m_index.end() && found->second.count >= HashBucket::Ways) {
+		const uint32_t lru = found->second.slots[HashBucket::Ways - 1u];
+		Forget(lru);
+	}
+	auto& bucket = m_index[hash];
+	for (uint8_t i = bucket.count; i > 0; --i) {
+		bucket.slots[i] = bucket.slots[i - 1u];
+	}
+	bucket.slots[0] = slot;
+	++bucket.count;
+	++m_live_count;
+}
+
+void ResourceMemo::RootTemplateRemove(uint64_t hash, uint32_t slot) {
+	if (const auto found = m_root_templates.find(hash); found != m_root_templates.end()) {
+		auto& bucket = found->second;
+		for (uint8_t i = 0; i < bucket.count; ++i) {
+			if (bucket.slots[i] == slot) {
+				for (uint8_t j = i + 1u; j < bucket.count; ++j) {
+					bucket.slots[j - 1u] = bucket.slots[j];
+				}
+				bucket.slots[--bucket.count] = NoSlot;
+				if (bucket.count == 0) m_root_templates.erase(found);
+				break;
+			}
+		}
+	}
+	auto& entry = m_entries[slot];
+	entry.in_root_templates = false;
+	entry.root_template_hash = 0;
+	entry.root_template_key.clear();
+}
+
+void ResourceMemo::RootTemplateInsert(uint64_t hash, uint32_t slot) {
+	if (m_entries[slot].in_root_templates) {
+		RootTemplateRemove(m_entries[slot].root_template_hash, slot);
+	}
+	auto& bucket = m_root_templates[hash];
+	if (bucket.count >= HashBucket::Ways) {
+		const uint32_t lru = bucket.slots[HashBucket::Ways - 1u];
+		bucket.slots[--bucket.count] = NoSlot;
+		auto& old = m_entries[lru];
+		old.in_root_templates = false;
+		old.root_template_hash = 0;
+		old.root_template_key.clear();
+	}
+	for (uint8_t i = bucket.count; i > 0; --i) {
+		bucket.slots[i] = bucket.slots[i - 1u];
+	}
+	bucket.slots[0] = slot;
+	++bucket.count;
+	auto& entry = m_entries[slot];
+	entry.in_root_templates = true;
+	entry.root_template_hash = hash;
+}
+
 void ResourceMemo::Forget(uint32_t index) {
 	auto& entry = m_entries[index];
-	if (const auto found = m_index.find(entry.hash); found != m_index.end() && found->second == index) {
-		m_index.erase(found);
+	const bool was_live = !entry.key.empty();
+	if (entry.in_root_templates) {
+		RootTemplateRemove(entry.root_template_hash, index);
+	}
+	if (was_live) {
+		if (const auto found = m_index.find(entry.hash); found != m_index.end()) {
+			auto& bucket = found->second;
+			for (uint8_t i = 0; i < bucket.count; ++i) {
+				if (bucket.slots[i] == index) {
+					for (uint8_t j = i + 1u; j < bucket.count; ++j) {
+						bucket.slots[j - 1u] = bucket.slots[j];
+					}
+					bucket.slots[--bucket.count] = NoSlot;
+					if (bucket.count == 0) m_index.erase(found);
+					break;
+				}
+			}
+		}
+		if (m_live_count > 0) --m_live_count;
 	}
 	entry.key.clear();
 	entry.observed_key.Clear();
+	entry.shared_snapshot.reset();
 	if (m_observed_last_slot == index) m_observed_last_slot = NoSlot;
+	if (m_retained_slot == index) m_retained_slot = NoSlot;
 	entry.referenced = false;
 	entry.clean_retry = 0;
 	entry.clean_refusals = 0;
+	if (m_exact && was_live) m_free_slots.push_back(index);
 }
 
 // Restrict the path to serial, ordinary graphics/resource walks. The read log
@@ -444,6 +542,8 @@ void ResourceMemo::Forget(uint32_t index) {
 bool ResourceMemo::MaterializePure(const ResourcePlan& plan, const SrtRuntime& runtime,
                                   ResourceSnapshot& snapshot, ResourceSpecialization& specialization) {
     m_retained_slot = NoSlot;
+    m_last_shared.reset();
+    m_last_retained_spec = false;
     if (m_pure_plan != &plan) {
         m_pure_plan = &plan;
         m_pure_entries.clear();
@@ -454,6 +554,7 @@ bool ResourceMemo::MaterializePure(const ResourcePlan& plan, const SrtRuntime& r
         runtime.read_clean_memory || runtime.read_scalar_run || runtime.read_clean_run ||
         runtime.compare_clean_batch || runtime.read_completed_ordinary || runtime.capture_native_srt ||
         runtime.capture_mixed_srt || runtime.can_native_word || runtime.native_words ||
+        runtime.can_deferred_native_word || runtime.deferred_native_words ||
         runtime.get_producer_sampler_mirror || runtime.producer_sampler_uses ||
         runtime.current_resource_branch || runtime.allow_write_descriptor_gate ||
         runtime.elide_invariant_guards || runtime.preserve_guard_specialization_reads ||
@@ -493,7 +594,7 @@ bool ResourceMemo::MaterializePure(const ResourcePlan& plan, const SrtRuntime& r
     }
     ::Common::UfcPureSrtStats::Walk();
     const bool eligible = ok && log.complete && log.entries.empty() && !snapshot.native_srt &&
-        (log.exact_user_data_mask & ~mask) == 0;
+        snapshot.deferred_native_words.empty() && (log.exact_user_data_mask & ~mask) == 0;
     if (eligible) {
         PureEntry next{std::move(saved_key), snapshot, specialization};
         if (m_pure_entries.size() < 4u) m_pure_entries.push_back(std::move(next));
@@ -519,6 +620,8 @@ bool ResourceMemo::Materialize(const ResourcePlan& plan, const SrtRuntime& runti
                                Output output) {
 	const MemoReport report(plan, runtime);
 	const auto last_output = std::exchange(m_retained_slot, NoSlot);
+	m_last_shared.reset();
+	m_last_retained_spec = false;
 	static const bool ufc_pure = [] {
 		const char* title = std::getenv("KYTY_UFC6_PERF");
 		const char* setting = std::getenv("KYTY_UFC6_PURE_SRT");
@@ -565,10 +668,13 @@ bool ResourceMemo::Materialize(const ResourcePlan& plan, const SrtRuntime& runti
 		m_observed_last_slot = NoSlot;
 		m_entries.clear();
 		m_index.clear();
+		m_root_templates.clear();
+		m_free_slots.clear();
+		m_live_count = 0;
 		m_hand = 0;
 	}
 	const bool native_backoff=exact && runtime.measured_indirect_runs && runtime.capture_mixed_srt;
-	if(m_native_backoff.Skip(native_backoff,m_index.empty())) {
+	if(m_native_backoff.Skip(native_backoff,m_live_count==0)) {
 		Bump(g_cooldown_skips);
 		Bump(g_uncached);
 		return MaterializeResources(plan,runtime,snapshot,specialization);
@@ -576,15 +682,19 @@ bool ResourceMemo::Materialize(const ResourcePlan& plan, const SrtRuntime& runti
 	// Recover the serial 789 path: full user-data key and bounded eight slots.
 	// During backoff retain any useful entries; don't log or insert new misses.
 	bool collect = true;
+	const uint32_t exact_cap = ExactSlots();
+	const bool small_local_exact = exact_cap <= 8u;
 	if (exact) {
-		if (m_exact_attempts == 64) {
-			m_exact_admission.FinishWindow(true, m_exact_hits);
+		const uint32_t window = small_local_exact ? 64u : std::max<uint32_t>(256u, exact_cap * 2u);
+		if (m_exact_attempts == window) {
+			m_exact_admission.FinishWindow(small_local_exact, m_exact_hits);
 			if (m_exact_hits < 16) {
 				// UFC cold plans with zero hits take the ordinary exact walk longer;
 				// periodically retry; never penalize a window with any useful entry.
 				m_exact_cooldown = ::Common::SrtArithmeticPolicy::ColdCooldown(local_exact, m_exact_hits);
 				if (m_exact_hits == 0) {
-					m_entries.clear(); m_index.clear(); m_hand = 0;
+					m_entries.clear(); m_index.clear(); m_root_templates.clear();
+					m_free_slots.clear(); m_live_count = 0; m_hand = 0;
 					m_exact_admission.Reset();
 					m_has_observed_keys = false;
 					m_observed_last_slot = NoSlot;
@@ -595,7 +705,7 @@ bool ResourceMemo::Materialize(const ResourcePlan& plan, const SrtRuntime& runti
 		if (m_exact_cooldown != 0) {
 			--m_exact_cooldown;
 			collect = false;
-			if (m_index.empty()) {
+			if (m_live_count == 0) {
 				Bump(g_cooldown_skips);
 				Bump(g_uncached);
 				return MaterializeResources(plan, runtime, snapshot, specialization);
@@ -617,10 +727,15 @@ bool ResourceMemo::Materialize(const ResourcePlan& plan, const SrtRuntime& runti
 	const bool root_rebase = root_base != 0;
 	const bool base_rebase = !root_rebase && exact && exact_buffer_rebase && runtime.project_exact_user_data &&
 	    runtime.read_memory != nullptr && m_exact_buffer_bases.EnabledFor(runtime.user_data);
-	if (base_rebase || root_rebase) {
+	// Primary exact_key keeps root_base intact so distinct per-mesh SRT roots do not collapse into
+	// a single bucket and thrash each other. Root-masked relocation runs only via m_root_templates.
+	uint64_t root_masked_ud = user_data_mask;
+	if (base_rebase) {
 		const auto present = (uint64_t{1} << runtime.user_data.size()) - 1u;
-		user_data_mask = (user_data_mask & present) &
-		    ~(root_rebase ? m_exact_root.Mask() : m_exact_buffer_bases.Mask());
+		user_data_mask = (user_data_mask & present) & ~m_exact_buffer_bases.Mask();
+	} else if (root_rebase) {
+		const auto present = (uint64_t{1} << runtime.user_data.size()) - 1u;
+		root_masked_ud = (user_data_mask & present) & ~m_exact_root.Mask();
 	}
 	// Don't replay a snapshot/validation log made with a different host-only
 	// fill or control-dependency policy (direct and indirect can share a shader).
@@ -633,6 +748,11 @@ bool ResourceMemo::Materialize(const ResourcePlan& plan, const SrtRuntime& runti
 	                             plan.resource_uses_dispatch_counts ? runtime.indirect_args_address : 0u,
 	                             plan.resource_uses_dispatch_counts ? runtime.workgroup_counts : std::span<const uint32_t>{},
 	                             user_data_mask, materialize_policy};
+	const ExactMemoKey root_masked_key {runtime.user_data, runtime.shader_base,
+	                                    plan.resource_uses_dispatch_counts ? runtime.indirect_args_address : 0u,
+	                                    plan.resource_uses_dispatch_counts ? runtime.workgroup_counts : std::span<const uint32_t>{},
+	                                    root_masked_ud, materialize_policy};
+	const uint64_t root_template_hash = root_rebase ? root_masked_key.Hash() : 0u;
 	// The projected-key contract guarantees stable, caller-owned SGPRs.
 	// Do not combine this proof with either address-rebasing policy.
 	const bool observed_mode = observed_user_data && exact && !root_rebase && !base_rebase &&
@@ -640,116 +760,230 @@ bool ResourceMemo::Materialize(const ResourcePlan& plan, const SrtRuntime& runti
 	    runtime.user_data.size() < 64 && !runtime.native_words &&
 	    !runtime.current_resource_branch && plan.resource_tracking_complete &&
 	    plan.srt_plan_complete && plan.shader_hash != 0xbcbcc6ba1e68c974ull;
-	uint32_t slot = NoSlot;
+
+	const auto key_matches = [&](const Entry& e) {
+		return exact ? exact_key.Matches(e.key) : e.key == m_key;
+	};
+	struct Candidate {
+		uint32_t slot = NoSlot;
+		bool     from_root_template = false;
+	};
+	std::array<Candidate, HashBucket::Ways * 2 + 1> candidates {};
+	uint8_t cand_count = 0;
+	const auto add_candidate = [&](uint32_t s, bool from_root_tpl) {
+		if (s == NoSlot || s >= m_entries.size() || m_entries[s].key.empty()) return;
+		for (uint8_t i = 0; i < cand_count; ++i) {
+			if (candidates[i].slot == s) return;
+		}
+		if (cand_count < candidates.size()) candidates[cand_count++] = {s, from_root_tpl};
+	};
 	bool observed_hit = false;
-	bool matches_retained_key = retain && last_output < m_entries.size() &&
-	                                  exact_key.Matches(m_entries[last_output].key);
-	if (matches_retained_key) {
-		slot = last_output;
-		m_hash = m_entries[slot].hash;
+	const bool retained_valid = retain && last_output < m_entries.size() &&
+	                            !m_entries[last_output].key.empty() &&
+	                            exact_key.Matches(m_entries[last_output].key);
+	if (retained_valid) {
+		m_hash = m_entries[last_output].hash;
+		add_candidate(last_output, false);
 	} else {
 		if (exact) m_hash = exact_key.Hash();
 		else BuildKey(runtime);
-		if (const auto found = m_index.find(m_hash); found != m_index.end() &&
-		    (exact ? exact_key.Matches(m_entries[found->second].key)
-		           : m_entries[found->second].key == m_key)) {
-			slot = found->second;
+	}
+	HashBucket* found_bucket = nullptr;
+	if (const auto found = m_index.find(m_hash); found != m_index.end()) {
+		found_bucket = &found->second;
+		for (uint8_t i = 0; i < found_bucket->count; ++i) {
+			const uint32_t s = found_bucket->slots[i];
+			if (key_matches(m_entries[s])) {
+				add_candidate(s, false);
+			}
 		}
 	}
-	if (slot == NoSlot && observed_mode && m_has_observed_keys) {
+	const uint8_t primary_cand_count = cand_count;
+	HashBucket* found_root_bucket = nullptr;
+	if (root_rebase) {
+		if (const auto found = m_root_templates.find(root_template_hash);
+		    found != m_root_templates.end()) {
+			found_root_bucket = &found->second;
+			for (uint8_t i = 0; i < found_root_bucket->count; ++i) {
+				const uint32_t s = found_root_bucket->slots[i];
+				if (m_entries[s].root_base != root_base &&
+				    root_masked_key.Matches(m_entries[s].root_template_key)) {
+					add_candidate(s, true);
+				}
+			}
+		}
+	}
+	if (cand_count == 0 && observed_mode && m_has_observed_keys) {
 		const auto matches_observed = [&](uint32_t i) {
 			return i < m_entries.size() && !m_entries[i].key.empty() &&
 			       m_entries[i].observed_key.Matches(exact_key);
 		};
-		// At most eight existing exact slots; no larger memo or new hash map.
-		if (matches_observed(m_observed_last_slot)) slot = m_observed_last_slot;
-		else for (uint32_t i = 0; i < m_entries.size(); ++i) {
-			if (i != m_observed_last_slot && matches_observed(i)) { slot = i; break; }
+		uint32_t obs = NoSlot;
+		if (matches_observed(m_observed_last_slot)) obs = m_observed_last_slot;
+		else {
+			const uint32_t limit = std::min<uint32_t>(static_cast<uint32_t>(m_entries.size()), 32u);
+			for (uint32_t i = 0; i < limit; ++i) {
+				if (i != m_observed_last_slot && matches_observed(i)) { obs = i; break; }
+			}
 		}
-		if (slot != NoSlot) {
+		if (obs != NoSlot) {
 			observed_hit = true;
-			matches_retained_key = retain && last_output == slot;
+			add_candidate(obs, false);
 		}
 	}
-	if (slot != NoSlot) {
-		auto& entry = m_entries[slot];
-		if (entry.clean_retry != 0) {
-			--entry.clean_retry;
+	uint32_t slot = NoSlot;
+	if (cand_count != 0) {
+		bool any_attempted = false;
+		bool any_refused   = false;
+		bool all_retrying  = true;
+		for (uint8_t ci = 0; ci < cand_count; ++ci) {
+			const uint32_t s = candidates[ci].slot;
+			const bool from_tpl = candidates[ci].from_root_template;
+			auto& entry = m_entries[s];
+			if (entry.clean_retry != 0) {
+				--entry.clean_retry;
+				continue;
+			}
+			all_retrying = false;
+			any_attempted = true;
+			// Compile validation only on the first matching key that reads memory.
+			const bool memory_free = entry.log.complete && entry.log.entries.empty();
+			if (!memory_free && exact && (root_rebase || runtime.read_clean_run != nullptr) &&
+			    !entry.clean_replay.compiled) {
+				entry.clean_replay.Compile(entry.log);
+			}
+			bool refused = false;
+			const bool bases_valid = !base_rebase ||
+			    m_exact_buffer_bases.Validate(entry.snapshot, runtime.user_data);
+			bool log_matches = false;
+			const bool relocated = from_tpl && root_rebase && entry.root_base != root_base;
+			if (bases_valid) {
+				if (relocated) {
+					// Only the pure batch callback can validate a shifted log. Never
+					// fall through to the old addresses on a refusal or mismatch.
+					if (m_exact_root.Relocate(entry.clean_replay.batch, entry.root_base, root_base,
+					                          m_relocated_batch)) {
+						const auto result = runtime.compare_clean_batch(m_relocated_batch, entry.log.values);
+						log_matches = result == ::Common::SrtBatchCompare::Result::Equal;
+						refused = result == ::Common::SrtBatchCompare::Result::Refused;
+					}
+				} else {
+					log_matches = memory_free ||
+					              SrtReadLogMatches(entry.log, runtime, &entry.clean_replay,
+					                                (exact_key.IsProjected() || observed_hit) ? &refused
+					                                                                         : nullptr);
+				}
+			}
+			if (log_matches) {
+				entry.clean_refusals = 0;
+				const bool matches_retained_key = retained_valid && last_output == s && !relocated;
+				if (!matches_retained_key) {
+					snapshot       = entry.snapshot;
+					specialization = entry.specialization;
+				}
+				// The snapshot carries all user data, including words the walk did not read.
+				if (!exact || exact_key.IsProjected() || observed_user_data || relocated) {
+					snapshot.user_data.assign(runtime.user_data.begin(), runtime.user_data.end());
+				}
+				const auto rebased = base_rebase
+				    ? (m_exact_buffer_bases.Apply(snapshot, runtime.user_data)
+				           ? RebaseResult::Patched : RebaseResult::Same)
+				    : exact ? (relocated ? RebaseResult::Patched : RebaseResult::Same)
+				            : Rebase(plan, runtime, entry, snapshot);
+				if (rebased != RebaseResult::Failed) {
+					if (!relocated && found_bucket != nullptr) BucketPromote(*found_bucket, s);
+					if (relocated && found_root_bucket != nullptr) BucketPromote(*found_root_bucket, s);
+					if (retain && !relocated) m_retained_slot = s;
+					if (observed_hit) m_observed_last_slot = s;
+					if (matches_retained_key) {
+						Bump(g_retained);
+						m_last_retained_spec = true;
+					}
+					if (rebased == RebaseResult::Same && !relocated && !base_rebase) {
+						const auto ud_bytes = runtime.user_data.size() * sizeof(uint32_t);
+						if (entry.shared_snapshot != nullptr) {
+							if (entry.shared_snapshot->user_data.size() == runtime.user_data.size() &&
+							    (ud_bytes == 0u || std::memcmp(entry.shared_snapshot->user_data.data(),
+							                                   runtime.user_data.data(), ud_bytes) == 0)) {
+								m_last_shared = entry.shared_snapshot;
+							}
+						} else if (snapshot.deferred_native_words.empty()) {
+							entry.shared_snapshot = std::make_shared<ResourceSnapshot>(snapshot);
+							m_last_shared = entry.shared_snapshot;
+						}
+					}
+					entry.referenced = true;
+					Bump(g_hits);
+					if (local_exact) ::Common::UfcPureSrtStats::ExactHit();
+					if (exact) {
+						if (collect) ++m_exact_hits;
+						else Bump(g_cooldown_hits);
+					}
+					if (rebased == RebaseResult::Patched) Bump(g_rebased);
+					return true;
+				}
+				Bump(g_rebase_fail);
+				if (!observed_hit && !from_tpl && slot == NoSlot) slot = s;
+			} else if (refused) {
+				any_refused = true;
+				entry.clean_retry = (1u << entry.clean_refusals) - 1u;
+				if (entry.clean_refusals < 5u) ++entry.clean_refusals;
+			}
+		}
+		if (all_retrying) {
 			Bump(g_uncached);
 			return MaterializeResources(plan, runtime, snapshot, specialization);
 		}
-		// Compile validation only on the first matching key that reads memory.
-		const bool memory_free = entry.log.complete && entry.log.entries.empty();
-		if (!memory_free && exact && (root_rebase || runtime.read_clean_run != nullptr) && !entry.clean_replay.compiled)
-			entry.clean_replay.Compile(entry.log);
-		bool refused = false;
-		const bool bases_valid = !base_rebase ||
-		    m_exact_buffer_bases.Validate(entry.snapshot, runtime.user_data);
-		bool log_matches = false;
-		const bool relocated = root_rebase && entry.root_base != root_base;
-		if (bases_valid) {
-			if (relocated) {
-				// Only the pure batch callback can validate a shifted log. Never
-				// fall through to the old addresses on a refusal or mismatch.
-				if (m_exact_root.Relocate(entry.clean_replay.batch, entry.root_base, root_base, m_relocated_batch)) {
-					const auto result = runtime.compare_clean_batch(m_relocated_batch, entry.log.values);
-					log_matches = result == ::Common::SrtBatchCompare::Result::Equal;
-					refused = result == ::Common::SrtBatchCompare::Result::Refused;
+		if (primary_cand_count != 0 || observed_hit) {
+			if (any_attempted) {
+				Bump(g_stale);
+				if (any_refused) Bump(g_stale_refused);
+				else Bump(g_stale_diff);
+				if (found_bucket != nullptr && found_bucket->count >= HashBucket::Ways) {
+					Bump(g_stale_bktfull);
 				}
-			} else {
-				log_matches = memory_free || SrtReadLogMatches(entry.log, runtime, &entry.clean_replay,
-				                                             (exact_key.IsProjected() || observed_hit) ? &refused : nullptr);
 			}
-		}
-		if (log_matches) {
-			entry.clean_refusals = 0;
-			if (!matches_retained_key) {
-				snapshot       = entry.snapshot;
-				specialization = entry.specialization;
-			}
-			// The snapshot carries all user data, including words the walk did not read.
-			if (!exact || exact_key.IsProjected() || observed_user_data)
-				snapshot.user_data.assign(runtime.user_data.begin(), runtime.user_data.end());
-			const auto rebased = base_rebase
-			    ? (m_exact_buffer_bases.Apply(snapshot, runtime.user_data) ? RebaseResult::Patched : RebaseResult::Same)
-			    : exact ? (relocated ? RebaseResult::Patched : RebaseResult::Same) : Rebase(plan, runtime, entry, snapshot);
-			if (rebased != RebaseResult::Failed) {
-				if (retain) m_retained_slot = slot;
-				if (observed_hit) m_observed_last_slot = slot;
-				if (matches_retained_key) Bump(g_retained);
-				entry.referenced = true;
-				Bump(g_hits);
-				if (local_exact) ::Common::UfcPureSrtStats::ExactHit();
-				if (exact) {
-					if (collect) ++m_exact_hits;
-					else Bump(g_cooldown_hits);
-				}
-				if (rebased == RebaseResult::Patched) Bump(g_rebased);
-				return true;
-			}
-			Bump(g_rebase_fail);
 		} else {
-			Bump(g_stale);
-			if (refused) {
-				// Projecting the key can expose a dirty entry on every draw.
-				// Retry a one-off refusal on the next draw. Back off only
-				// after repeated refusals of this key, up to 31 opportunities.
-				entry.clean_retry = (1u << entry.clean_refusals) - 1u;
-				if (entry.clean_refusals < 5u) ++entry.clean_refusals;
+			// Only secondary root templates were tried and none matched: treat as miss for admission.
+			if (exact && !collect) {
+				Bump(g_cooldown_skips);
+				Bump(g_uncached);
 				return MaterializeResources(plan, runtime, snapshot, specialization);
 			}
+			const bool full = m_live_count >= exact_cap;
+			if (exact && m_exact_admission.RequireRepeat(small_local_exact, full) &&
+			    !m_exact_admission.Observe(m_hash)) {
+				if (local_exact && !full) ::Common::UfcPureSrtStats::ColdSkip();
+				Bump(g_admission_skips);
+				Bump(g_uncached);
+				return MaterializeResources(plan, runtime, snapshot, specialization);
+			}
+			Bump(g_misses);
 		}
-		// An observed-key match may have a different full static hash.
-		// A failed validation cannot replace that entry under the new hash.
-		if (observed_hit) slot = NoSlot;
+		if (any_refused && primary_cand_count != 0) {
+			return MaterializeResources(plan, runtime, snapshot, specialization);
+		}
+		if (!observed_hit && slot == NoSlot && primary_cand_count != 0) {
+			// Primary exact_key already has a slot whose memory mutated in-place: overwrite it
+			// in-place instead of filling 4 ways with stale snapshots of the same key (which
+			// previously caused 4x CompareCleanShaderResourceBatch per stale lookup!).
+			// HashBucket still keeps 4-way collision protection for distinct keys sharing a hash.
+			for (uint8_t ci = 0; ci < cand_count; ++ci) {
+				if (!candidates[ci].from_root_template &&
+				    key_matches(m_entries[candidates[ci].slot])) {
+					slot = candidates[ci].slot;
+					break;
+				}
+			}
+		}
 	} else {
 		if (exact && !collect) {
 			Bump(g_cooldown_skips);
 			Bump(g_uncached);
 			return MaterializeResources(plan, runtime, snapshot, specialization);
 		}
-		const bool full = m_index.size() >= ExactSlots();
-		if (exact && m_exact_admission.RequireRepeat(true, full) &&
+		const bool full = m_live_count >= exact_cap;
+		if (exact && m_exact_admission.RequireRepeat(small_local_exact, full) &&
 		    !m_exact_admission.Observe(m_hash)) {
 			if (local_exact && !full) ::Common::UfcPureSrtStats::ColdSkip();
 			Bump(g_admission_skips);
@@ -770,8 +1004,10 @@ bool ResourceMemo::Materialize(const ResourcePlan& plan, const SrtRuntime& runti
 	// matching but stale entry its stored key is already that exact snapshot;
 	// do not rebuild it from inputs a validation/materialization callback may
 	// have changed. Hits and rejected misses never need a temporary key copy.
-	const bool keep_exact_key = exact && slot != NoSlot;
+	const bool keep_exact_key = exact && slot != NoSlot && exact_key.Matches(m_entries[slot].key);
 	if (exact && !keep_exact_key) exact_key.Assign(m_key);
+	std::vector<uint32_t> captured_root_key;
+	if (root_rebase) root_masked_key.Assign(captured_root_key);
 	bool ok = false;
 	{
 		m_log.max_value_bytes = exact ? 4096 : SrtReadLog::MaxValueBytes;
@@ -780,8 +1016,8 @@ bool ResourceMemo::Materialize(const ResourcePlan& plan, const SrtRuntime& runti
 		ok = MaterializeResources(plan, scope.Runtime(), snapshot, specialization);
 	}
 	if (!ok) return false;
-	m_native_backoff.Observe(native_backoff,m_index.empty(),bool(snapshot.native_srt));
-	if (snapshot.native_srt || !m_log.complete || (root_rebase && !m_exact_root.LogEligible(m_log, snapshot, root_base))) {
+	m_native_backoff.Observe(native_backoff, m_live_count == 0, bool(snapshot.native_srt));
+	if (snapshot.native_srt || !snapshot.deferred_native_words.empty() || !m_log.complete) {
 		if (slot != NoSlot) Forget(slot);
 		return true;
 	}
@@ -798,30 +1034,41 @@ bool ResourceMemo::Materialize(const ResourcePlan& plan, const SrtRuntime& runti
 	if (grew && !exact) {
 		m_entries.clear();
 		m_index.clear();
+		m_root_templates.clear();
+		m_free_slots.clear();
+		m_live_count = 0;
 		m_hand = 0;
 		slot   = NoSlot;
 		BuildKey(runtime);
 	}
 	if (slot == NoSlot) {
 		slot = Victim();
-		// A different key with the same hash loses its index entry (it can no longer be found).
-		if (const auto found = m_index.find(m_hash); found != m_index.end()) Forget(found->second);
-		m_index[m_hash] = slot;
+		BucketInsert(m_hash, slot);
+	} else if (const auto found = m_index.find(m_hash); found != m_index.end()) {
+		BucketPromote(found->second, slot);
 	}
 	auto& entry = m_entries[slot];
 	entry.hash  = m_hash;
 	entry.root_base = root_base;
 	if (!keep_exact_key) entry.key = m_key;
 	// Changed bytes can keep precisely the same ordered access structure.
-    // Reuse only that structure; the swapped log contains all current values.
-    const bool same_read_shape = entry.clean_replay.SameShape(entry.log, m_log);
+	// Reuse only that structure; the swapped log contains all current values.
+	const bool same_read_shape = entry.clean_replay.SameShape(entry.log, m_log);
 	std::swap(entry.log, m_log);
 	if (!same_read_shape) entry.clean_replay.Clear();
 	entry.snapshot       = snapshot;
+	entry.shared_snapshot.reset();
 	// An exact projected hit always emits user data from the current draw.
 	if (exact_key.IsProjected()) entry.snapshot.user_data.clear();
 	entry.specialization = specialization;
+	if (root_rebase && m_exact_root.LogEligible(entry.log, entry.snapshot, root_base)) {
+		RootTemplateInsert(root_template_hash, slot);
+		entry.root_template_key = std::move(captured_root_key);
+	} else if (entry.in_root_templates) {
+		RootTemplateRemove(entry.root_template_hash, slot);
+	}
 	entry.observed_key.Clear();
+	entry.shared_snapshot.reset();
 	if (observed_mode && entry.log.capture_exact_user_data && !snapshot.native_srt &&
 	    !snapshot.ds_transition_descriptor.captured) {
 		entry.observed_key.Compile(exact_key, entry.key, entry.log.exact_user_data_mask);

@@ -8,7 +8,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <string_view>
 #include <thread>
 #include <atomic>
@@ -57,24 +59,33 @@ inline Slot* CurrentSlot() {
 }
 class Scope {
     Slot* slot = nullptr;
-    State previous;
-public:
-    Scope(uint32_t id, std::string_view symbol, uint64_t caller,
-          uint64_t a0, uint64_t a1, uint64_t a2) {
-        if (!Enabled() || !(slot = CurrentSlot())) return;
+    alignas(State) std::byte previous_storage[sizeof(State)];
+    [[gnu::noinline]] void Enter(uint32_t id, std::string_view symbol, uint64_t caller,
+                                 uint64_t a0, uint64_t a1, uint64_t a2) {
+        slot = CurrentSlot();
+        if (!slot) return;
         std::lock_guard lock(slot->mutex);
-        previous = slot->state;
+        std::construct_at(reinterpret_cast<State*>(previous_storage), slot->state);
         slot->state = {id, caller, {a0, a1, a2}, symbol,
                        std::chrono::steady_clock::now(), true};
     }
-    ~Scope() {
-        if (!slot) return;
+    [[gnu::noinline]] void Exit() {
+        auto* prev = std::launder(reinterpret_cast<State*>(previous_storage));
         std::lock_guard lock(slot->mutex);
-        if (previous.active) slot->state = previous; // nested CallGuest/HLE
+        if (prev->active) slot->state = *prev; // nested CallGuest/HLE
         else {
             slot->state.active = false;
             slot->state.since = std::chrono::steady_clock::now();
         }
+        std::destroy_at(prev);
+    }
+public:
+    Scope(uint32_t id, std::string_view symbol, uint64_t caller,
+          uint64_t a0, uint64_t a1, uint64_t a2) {
+        if (Enabled()) [[unlikely]] Enter(id, symbol, caller, a0, a1, a2);
+    }
+    ~Scope() {
+        if (slot) [[unlikely]] Exit();
     }
     Scope(const Scope&) = delete;
     Scope& operator=(const Scope&) = delete;

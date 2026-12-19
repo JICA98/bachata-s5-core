@@ -83,8 +83,9 @@ public:
     struct Candidate {uint64_t address=0,bytes=0,tick=0,shader=0;};
     static constexpr bool Relevant(uint64_t a,uint64_t n) {
         if (!n || a>UINT64_MAX-n) return false;
-        constexpr std::array<uint64_t,6> pages{0x207b10000ull,0x207b20000ull,
-            0x20fa60000ull,0x20fa70000ull,0x20ed70000ull,0x2092e0000ull};
+        constexpr std::array<uint64_t,8> pages{0x207b10000ull,0x207b20000ull,
+            0x20fa60000ull,0x20fa70000ull,0x20ed70000ull,0x2092e0000ull,
+            0x20ec70000ull,0x2fb170000ull};
         for(auto p:pages) if(a<p+65536 && p<a+n)return true;
         return a<0x21de10000ull && 0x21de00000ull<a+n;
     }

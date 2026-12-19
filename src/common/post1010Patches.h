@@ -14,7 +14,10 @@ inline bool ApprovedUfc() {
     static const bool v = ApprovedUfc(On(std::getenv("KYTY_UFC6_PERF")), On(std::getenv("KYTY_DS_PERF")));
     return v;
 }
-inline bool LazySrt() { return ApprovedUfc(); }
+inline bool LazySrt() {
+    static const bool ds_lazy = On(std::getenv("KYTY_DS_LAZY_SRT"));
+    return ApprovedUfc() || ds_lazy;
+}
 inline bool LazyDraw() { return ApprovedUfc(); }
 constexpr bool LazyCleanAllowed(bool approved, bool diagnostic, bool clean_reader,
                                 bool own_scratch, bool control, bool dispatch_counts) noexcept {

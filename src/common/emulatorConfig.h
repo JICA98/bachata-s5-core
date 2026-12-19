@@ -3,8 +3,9 @@
 
 #include "common/common.h"
 
-#include <cstddef>
 #include <array>
+#include <atomic>
+#include <cstddef>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -280,9 +281,12 @@ bool                  CommandBufferDumpEnabled();
 std::filesystem::path GetCommandBufferDumpFolder();
 
 bool GraphicsDebugDumpEnabled();
+// Fast-path mirror of GraphicsDebugDumpEnabled() && GetPrintfDirection() != Silent.
+inline std::atomic<bool> g_graphics_debug_dump_active {false};
 
 // Empty when --dump-shaders is not given.
 const std::filesystem::path& GetShaderDumpFolder();
+bool                         IsDsLightingDump();
 
 LogDirection          GetPrintfDirection();
 std::filesystem::path GetPrintfOutputFile();

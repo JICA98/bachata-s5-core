@@ -10,6 +10,7 @@
 #include "graphics/host_gpu/renderer/cache/meshMergeTable.h"
 #include "graphics/host_gpu/renderer/pipeline/textureDescMemo.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptorSetReuse.h"
+#include "graphics/host_gpu/renderer/gpuPipeline.h"
 #include "graphics/host_gpu/renderer/pipelineProbe.h"
 #include "graphics/host_gpu/renderer/registerOverride.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
@@ -20,6 +21,7 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <array>
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <span>
@@ -164,6 +166,13 @@ public:
 	void BeginRendering(const RenderState& state) const;
 	void EndRendering(PassEnd reason = PassEnd::Other) const;
 	[[nodiscard]] bool IsRendering() const noexcept { return m_rendering; }
+	void MarkIndirectArgsDirty() const noexcept { m_indirect_args_dirty = true; }
+	[[nodiscard]] bool IndirectArgsDirty() const noexcept { return m_indirect_args_dirty; }
+	[[nodiscard]] bool ConsumeIndirectArgsDirty() const noexcept {
+		const bool was = m_indirect_args_dirty;
+		m_indirect_args_dirty = false;
+		return was;
+	}
 	// Counts render passes; Image::pass_serial records the last pass that used an image.
 	[[nodiscard]] uint64_t PassSerial() const noexcept { return m_pass_serial; }
 	// What a KYTY_MESH_MERGE batch checks: a count of the primary-buffer commands recorded since
@@ -193,6 +202,62 @@ public:
 	}
 
 	[[nodiscard]] vk::CommandBuffer Handle() const;
+	// Raw handle for read-only state binds (descriptors/push/pipeline) that do not read/write GPU memory.
+	[[nodiscard]] vk::CommandBuffer BindHandle() const;
+	// Compute dispatch handle: does not auto-flush pending compute access barriers so independent
+	// dispatches can overlap on the GPU. Any non-compute Handle() call flushes automatically.
+	[[nodiscard]] vk::CommandBuffer ComputeHandle() const;
+	struct ComputeHazardAccess {
+		static constexpr uint32_t kMaxBufs = 32;
+		static constexpr uint32_t kMaxImgs = 32;
+		std::array<std::pair<uint64_t, uint64_t>, kMaxBufs> write_ranges {};
+		std::array<std::pair<uint64_t, uint64_t>, kMaxBufs> read_ranges {};
+		std::array<uint32_t, kMaxImgs>                      write_images {};
+		std::array<uint32_t, kMaxImgs>                      read_images {};
+		uint32_t                                            write_range_count = 0;
+		uint32_t                                            read_range_count  = 0;
+		uint32_t                                            write_image_count = 0;
+		uint32_t                                            read_image_count  = 0;
+		bool                                                unbounded_write   = false;
+		bool                                                unbounded_read    = false;
+
+		void AddWriteRange(uint64_t begin, uint64_t end) noexcept {
+			if (write_range_count < kMaxBufs) write_ranges[write_range_count++] = {begin, end};
+			else unbounded_write = true;
+		}
+		void AddReadRange(uint64_t begin, uint64_t end) noexcept {
+			if (read_range_count < kMaxBufs) read_ranges[read_range_count++] = {begin, end};
+			else unbounded_read = true;
+		}
+		void AddWriteImage(uint32_t id) noexcept {
+			if (write_image_count < kMaxImgs) write_images[write_image_count++] = id;
+			else unbounded_write = true;
+		}
+		void AddReadImage(uint32_t id) noexcept {
+			if (read_image_count < kMaxImgs) read_images[read_image_count++] = id;
+			else unbounded_read = true;
+		}
+	};
+	void FlushPendingComputeBarrier() const;
+	void ClearPendingComputeBarrier() const noexcept;
+	[[nodiscard]] bool HasPendingComputeBarrier() const noexcept { return m_cs_barrier_pending; }
+	[[nodiscard]] bool ComputePreBarrierDone() const noexcept { return m_cs_pre_barrier_done; }
+	void NoteComputePreBarrierDone() const noexcept { m_cs_pre_barrier_done = true; }
+	[[nodiscard]] bool ComputeIndirectDrained() const noexcept { return m_cs_indirect_drained; }
+	void NoteComputeIndirectDrained() const noexcept { m_cs_indirect_drained = true; }
+	[[nodiscard]] bool HasComputeHazard(const ComputeHazardAccess& access) const noexcept;
+	[[nodiscard]] bool DeferComputeAccessBarrier(const ComputeHazardAccess& access) const noexcept;
+	[[nodiscard]] bool HasRecordedCommands() const noexcept {
+		return m_primary_cmd_seq > 1u || m_cs_barrier_pending || m_has_compute_cmds || m_rendering;
+	}
+	void NoteComputeAccessBarrier() const noexcept { m_compute_access_seq = m_primary_cmd_seq; }
+	[[nodiscard]] bool ComputeBarrierJustEmitted() const noexcept {
+		return m_compute_access_seq != 0 && m_primary_cmd_seq == m_compute_access_seq;
+	}
+	void NoteIndirectFixupBarrier() const noexcept { m_indirect_fixup_seq = m_primary_cmd_seq; }
+	[[nodiscard]] bool IndirectFixupJustEmitted() const noexcept {
+		return m_indirect_fixup_seq != 0 && m_primary_cmd_seq == m_indirect_fixup_seq;
+	}
 	// The secondary command buffer of the open render pass; valid only between BeginRendering
 	// and the next EndRendering.
 	[[nodiscard]] vk::CommandBuffer PassHandle() const;
@@ -201,18 +266,35 @@ public:
 	[[nodiscard]] GraphicContext&   GetGraphics() const noexcept { return m_graphics; }
 	[[nodiscard]] RenderContext&    GetContext() const noexcept { return m_context; }
 	// KYTY_GPU_PIPELINE: a record-thread job reads the registers of its item's snapshot, never the
-	// live blocks the front keeps writing (RegisterSnapshotScope).
+	// live blocks the front keeps writing (RegisterSnapshotScope). Front checks inline OnBack()
+	// (2 ARM64 instructions, zero TLSDESC dynamic lookup).
 	[[nodiscard]] HW::Context& GetRegisters() const noexcept {
 		PipelineProbe::OnRegisterBlockAccess();
-		return PickRegisters(t_register_override.context, *m_registers);
+		if (GpuPipeline::OnBack()) [[unlikely]] {
+			if (auto* override_ctx = g_back_register_override.context; override_ctx != nullptr) {
+				return *override_ctx;
+			}
+		}
+		return *m_registers;
 	}
 	[[nodiscard]] HW::UserConfig& GetUserConfig() const noexcept {
 		PipelineProbe::OnRegisterBlockAccess();
-		return PickRegisters(t_register_override.user_config, *m_user_config);
+		if (GpuPipeline::OnBack()) [[unlikely]] {
+			if (auto* override_ucfg = g_back_register_override.user_config;
+			    override_ucfg != nullptr) {
+				return *override_ucfg;
+			}
+		}
+		return *m_user_config;
 	}
 	[[nodiscard]] HW::Shader& GetShaders() const noexcept {
 		PipelineProbe::OnRegisterBlockAccess();
-		return PickRegisters(t_register_override.shaders, *m_shaders);
+		if (GpuPipeline::OnBack()) [[unlikely]] {
+			if (auto* override_sh = g_back_register_override.shaders; override_sh != nullptr) {
+				return *override_sh;
+			}
+		}
+		return *m_shaders;
 	}
 	// The live register blocks (the front copies them for a queued item).
 	[[nodiscard]] const HW::Context&    LiveRegisters() const noexcept { return *m_registers; }
@@ -225,6 +307,7 @@ private:
 		m_registers   = &registers;
 		m_user_config = &user_config;
 		m_shaders     = &shaders;
+		m_bound.store(true, std::memory_order_release);
 	}
 
 	void Begin();
@@ -250,18 +333,44 @@ private:
 	bool m_crash_enabled = false;
 	AstroCrashEvidence::Ops m_crash_ops{};
 	mutable RenderState m_render_state;
-	mutable bool        m_rendering   = false;
+	mutable bool        m_rendering           = false;
+	mutable bool        m_indirect_args_dirty = true;
 	mutable uint64_t    m_pass_shader  = 0;
     mutable uint64_t    m_pass_aux=0;
 	mutable uint32_t    m_pass_draws   = 0;
 	mutable uint64_t    m_pass_indices = 0;
 	mutable uint64_t    m_pass_serial  = 0;
 	mutable uint64_t    m_primary_epoch = 0;
+	mutable uint64_t    m_primary_cmd_seq    = 0;
+	mutable uint64_t    m_compute_access_seq = 0;
+	mutable uint64_t    m_indirect_fixup_seq = 0;
+	struct ComputeHazardSet {
+		static constexpr uint32_t kMaxWrites = 64;
+		static constexpr uint32_t kMaxReads  = 128;
+		static constexpr uint32_t kMaxWImgs  = 32;
+		static constexpr uint32_t kMaxRImgs  = 64;
+		std::array<std::pair<uint64_t, uint64_t>, kMaxWrites> write_ranges {};
+		std::array<std::pair<uint64_t, uint64_t>, kMaxReads>  read_ranges {};
+		std::array<uint32_t, kMaxWImgs>                       write_images {};
+		std::array<uint32_t, kMaxRImgs>                       read_images {};
+		uint32_t                                              write_range_count = 0;
+		uint32_t                                              read_range_count  = 0;
+		uint32_t                                              write_image_count = 0;
+		uint32_t                                              read_image_count  = 0;
+		bool                                                  unbounded_write   = false;
+		bool                                                  unbounded_read    = false;
+	};
+	mutable ComputeHazardSet m_cs_hazards {};
+	mutable bool             m_cs_barrier_pending  = false;
+	mutable bool             m_cs_pre_barrier_done = false;
+	mutable bool             m_cs_indirect_drained = false;
+	mutable bool             m_has_compute_cmds    = false;
 	mutable PassEnd     m_epoch_reason = PassEnd::Other;
 	mutable vk::Pipeline m_pass_pipeline = nullptr;
 	mutable RecordShadow m_record_shadow;
 	bool                m_hoist_barriers = false;
 	GpuTimer&           m_timer;
+	std::atomic<bool>   m_bound       {false};
 	HW::Context*        m_registers   = nullptr;
 	HW::UserConfig*     m_user_config = nullptr;
 	HW::Shader*         m_shaders     = nullptr;
@@ -298,9 +407,14 @@ public:
 	                                             uint32_t thread_group_y, uint32_t thread_group_z,
 	                                             uint32_t mode, bool async_compute,
 	                                             GpuPipeline::PreparedComputeProgram& out);
+	GpuPipeline::Prefetch PrefetchDispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
+	                                               uint32_t mode, bool async_compute,
+	                                               GpuPipeline::PreparedComputeProgram& out);
 	GpuPipeline::Prefetch PrefetchDraw(CommandBuffer& buffer, bool indexed, uint32_t count,
 	                                   uint32_t instance_count,
 	                                   GpuPipeline::PreparedDrawShaders& out);
+	GpuPipeline::Prefetch PrefetchDrawIndirect(CommandBuffer& buffer, const IndirectDrawArgs& args,
+	                                           GpuPipeline::PreparedDrawShaders& out);
 
 	void PrepareBindings(const ShaderStageRuntime& runtime, PreparedBindings& prepared);
 	const char* TryRecordDsNativeBufferClear(CommandBuffer& buffer, const ShaderParams& params,
@@ -351,6 +465,9 @@ private:
 	};
 
 	// slot: the program's TextureDescMemo slot for this image (bind-memo bit TextureDesc), or null.
+	void ResolveTexture(const ShaderRecompiler::IR::ImageResource& resource,
+	                    const ShaderRecompiler::IR::DescriptorValue& value,
+	                    TextureDescMemo::Slot* slot, TextureBinding& out);
 	[[nodiscard]] TextureBinding ResolveTexture(const ShaderRecompiler::IR::ImageResource& resource,
 	                                            const ShaderRecompiler::IR::DescriptorValue& value,
 	                                            TextureDescMemo::Slot* slot = nullptr);
@@ -371,11 +488,26 @@ private:
 	                                          const DrawCallInfo& draw,
 	                                          uint32_t            render_target_slice_offset,
 	                                          DrawRenderState& state, bool sample_lookup = false);
+	[[nodiscard]] bool AnyDrawDiagnosticsEnabled(const DrawRenderState& state) const;
 	void ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buffer, const DrawCallInfo& draw,
 	                         DrawRenderState& state, vk::PrimitiveTopology topology,
 	                         const DrawEmitInfo& emit, const DrawIndexBufferSource& index_source,
 	                         bool primitive_restart_enable,
 	                         const IndirectDrawArgs* indirect = nullptr);
+	[[gnu::noinline]] void ExecutePreparedDrawFast(uint64_t submit_id, CommandBuffer& buffer,
+	                                               const DrawCallInfo& draw, DrawRenderState& state,
+	                                               vk::PrimitiveTopology topology,
+	                                               const DrawEmitInfo& emit,
+	                                               const DrawIndexBufferSource& index_source,
+	                                               bool primitive_restart_enable,
+	                                               const IndirectDrawArgs* indirect);
+	[[gnu::noinline]] [[gnu::cold]] void
+	ExecutePreparedDrawDiagnostic(uint64_t submit_id, CommandBuffer& buffer,
+	                              const DrawCallInfo& draw, DrawRenderState& state,
+	                              vk::PrimitiveTopology topology, const DrawEmitInfo& emit,
+	                              const DrawIndexBufferSource& index_source,
+	                              bool primitive_restart_enable,
+	                              const IndirectDrawArgs* indirect);
 	// Mesh emulation result: the vertex records' address for the generated vertex stage and the
 	// index count of the triangle-list draw that reads them.
 	struct EmulatedMeshDraw {

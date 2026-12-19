@@ -741,10 +741,32 @@ void StoreWord(ValueEmitContext& ctx, const IR::Inst& inst, IR::MemoryInfo mem) 
 	});
 }
 
+uint32_t AtomicGuardCondition(ValueEmitContext& ctx, const IR::Inst& inst) {
+	auto active = ctx.Arg(inst, inst.NumArgs() - 1);
+	if (!inst.HasUses()) {
+		const auto op = inst.GetOpcode();
+		if (op == IR::ValueOpcode::BufferAtomicIAdd32 ||
+		    op == IR::ValueOpcode::BufferAtomicISub32 ||
+		    op == IR::ValueOpcode::BufferAtomicOr32 ||
+		    op == IR::ValueOpcode::BufferAtomicXor32) {
+			const auto data_val = inst.Arg(inst.NumArgs() - 2).Resolve();
+			if (data_val.IsImmediate() && data_val.GetType() == IR::Type::U32) {
+				if (data_val.U32() == 0u) return ConstantBool(ctx.state, false);
+				return active;
+			}
+			const auto nonzero = Binary(ctx.state, spv::OpINotEqual, TypeBool(ctx.state),
+			                            ctx.Arg(inst, inst.NumArgs() - 2),
+			                            ConstantU32(ctx.state, 0u));
+			active             = EmitLogicalAndBool(ctx.state, active, nonzero);
+		}
+	}
+	return active;
+}
+
 template <typename Fn>
 uint32_t EmitAtomicAccess(ValueEmitContext& ctx, const IR::Inst& inst,
                           const IR::MemoryInfo& mem, Fn&& operation) {
-	return EmitValueOrZeroIfCondition(ctx.state, ctx.Arg(inst, inst.NumArgs() - 1), [&]() {
+	return EmitValueOrZeroIfCondition(ctx.state, AtomicGuardCondition(ctx, inst), [&]() {
 		auto index = DwordIndex(ctx, inst, mem);
 		if (mem.kind == IR::ResourceKind::Lds || mem.kind == IR::ResourceKind::Gds) {
 			// Keep region-address truncation local to DS atomics.
@@ -1373,7 +1395,7 @@ uint32_t EmitIndirectBdaAtomic(ValueEmitContext& ctx, const IR::Inst& inst, bool
 	auto& state = ctx.state;
 	const auto type = wide ? TypeU64(state) : TypeU32(state);
 	const auto zero = wide ? ConstantU64(state, 0) : ConstantU32(state, 0);
-	return EmitValueOrDefaultIfCondition(state, ctx.Arg(inst, inst.NumArgs() - 1), type, zero,
+	return EmitValueOrDefaultIfCondition(state, AtomicGuardCondition(ctx, inst), type, zero,
 	    [&]() {
 		const auto access = PrepareIndirectBuffer(state, IndirectBufferArgs(ctx, inst), false);
 		const auto valid = IndirectBufferInBounds(

@@ -852,9 +852,10 @@ struct CompiledShaderInfo {
 // Portable form of the x86 SRT walker: the same table levels the JIT would encode, executed in C++
 // on hosts that cannot run the generated code (ARM64).
 struct SrtWalkRead {
-	int32_t  offset       = 0;
-	uint32_t flat_offset  = 0;
-	uint32_t entry_index  = 0;
+	int32_t  offset      = 0;
+	uint32_t flat_offset = 0;
+	uint32_t entry_index = 0;
+	bool     clean       = false;
 };
 
 struct SrtWalkLevel {
@@ -868,6 +869,7 @@ struct SrtWalkLevel {
 
 struct SrtWalkProgram {
 	uint32_t                  user_data_count = 0;
+	bool                      has_clean_slots = false;
 	std::vector<SrtWalkLevel> roots;
 };
 
@@ -947,6 +949,9 @@ struct ResourcePlan {
 	// A contiguous flat table whose values have no host materialization consumers.
 	bool                                srt_native_snapshot = false;
 	std::vector<uint8_t>                srt_native_leaf_slots;
+	// SRT slots proven unreachable from any descriptor_source, uniform_fill, or other srt_read
+	// (may still appear in control_flow branch conditions, which evaluate before flat refresh).
+	std::vector<uint8_t>                srt_deferred_leaf_slots;
     // Direct complete S# roots with no other host consumer. Indexed by S# / SRT slot.
     std::vector<std::array<uint32_t,4>> producer_sampler_slots;
     std::vector<uint32_t> producer_sampler_slot_owner;
@@ -978,9 +983,10 @@ struct ResourcePlan {
 	// and material keys). A walk uses the plan's own `scratch` unless given another one: concurrent
 	// walks of one plan each need their own (MaterializeResources' scratch overload).
 	struct Scratch {
-		std::unique_ptr<SrtPathReplay> serial_path;
-		std::deque<EvaluationContext> evaluation_contexts;
-		std::vector<uint8_t>          active_sources;
+		std::unique_ptr<SrtPathReplay>  serial_path;
+		std::deque<EvaluationContext>   evaluation_contexts;
+		std::vector<EvaluationContext*> context_ptrs;
+		std::vector<uint8_t>            active_sources;
 		std::vector<uint8_t>          visited_blocks;
 		std::vector<uint8_t>          reachable_blocks;
 		std::vector<uint32_t>         pending_blocks;

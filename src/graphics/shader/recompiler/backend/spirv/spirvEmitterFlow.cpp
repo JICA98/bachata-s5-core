@@ -797,7 +797,7 @@ void EmitDataCacheInvalidate(EmitterState& state) {
 	                          spv::MemorySemanticsImageMemoryMask));
 }
 
-void EmitBarrier(EmitterState& state) {
+static void EmitBarrierImpl(EmitterState& state, bool allow_pure_workgroup) {
 	const auto tessellation = state.program.stage == ShaderType::TessellationControl;
 	if (!tessellation && ShaderWorkgroupInput(state.program.stage, state.input_info) == nullptr) {
 		// Independent graphics invocations have no native workgroup left to synchronize.
@@ -811,16 +811,30 @@ void EmitBarrier(EmitterState& state) {
 	// across workgroup waves, not only LDS. In the light-list producer path,
 	// missing UniformMemory/ImageMemory semantics can leave the consumer
 	// with the previous zero group count even with valid GPU writes.
-	const auto written = [](const auto& resource) { return resource.written; };
-	if (std::ranges::any_of(state.program.info.buffers, written) ||
-	    std::ranges::any_of(state.program.info.images, written)) {
-		memory = memory | spv::MemorySemanticsUniformMemoryMask |
-		         spv::MemorySemanticsImageMemoryMask;
+	// When AnalyzePureWorkgroupBarriers proves this barrier cannot observe any
+	// prior global write nor create a WAR hazard with a later global write,
+	// omit UniformMemory/ImageMemory so LDS-only loops (e.g. bitonic sort)
+	// emit a fast workgroup-local barrier instead of flushing L1/UCHE.
+	if (!allow_pure_workgroup) {
+		const auto written = [](const auto& resource) { return resource.written; };
+		if (std::ranges::any_of(state.program.info.buffers, written) ||
+		    std::ranges::any_of(state.program.info.images, written)) {
+			memory = memory | spv::MemorySemanticsUniformMemoryMask |
+			         spv::MemorySemanticsImageMemoryMask;
+		}
 	}
 	const auto semantics = tessellation ? spv::MemorySemanticsMaskNone
 	                                    : spv::MemorySemanticsAcquireReleaseMask | memory;
 	state.builder.AddFunction(spv::OpControlBarrier, ConstantU32(state, spv::ScopeWorkgroup),
 	                          ConstantU32(state, memory_scope), ConstantU32(state, semantics));
+}
+
+void EmitBarrier(EmitterState& state, const IR::Inst& inst) {
+	EmitBarrierImpl(state, state.pure_workgroup_barriers.contains(&inst));
+}
+
+void EmitMeshBarrier(EmitterState& state) {
+	EmitBarrierImpl(state, false);
 }
 
 // KYTY_PS_LIVE_ELECT: BuiltIn HelperInvocation where declared (pixel stage with the option), else false.
@@ -960,6 +974,117 @@ static uint32_t EmitQuadRead(EmitterState& state, uint32_t type, uint32_t value,
 	return result;
 }
 
+static bool RelativeSubgroupShuffleAvailable(const ValueEmitContext& ctx) {
+	const auto& state = ctx.state;
+	return state.device_features.relative_swizzle && ctx.other_half == nullptr &&
+	       state.lane_half == 0 && state.lane_count == 1 && !state.subgroup_isolated &&
+	       state.device_features.subgroup_size_min >= 32u;
+}
+
+static bool RelativeDppAvailable(const ValueEmitContext& ctx) {
+	return !DemonsPcDppPolicy::Applies(DemonsPcDppPolicy::Enabled(), ctx.state.program.shader_hash) &&
+	       RelativeSubgroupShuffleAvailable(ctx);
+}
+
+static uint32_t EmitRelativeSubgroupShuffle(EmitterState& state, spv::Op op, uint32_t type,
+                                            uint32_t value, uint32_t delta) {
+	state.builder.RequireCapability(op == spv::OpGroupNonUniformShuffleXor
+	                                    ? spv::CapabilityGroupNonUniformShuffle
+	                                    : spv::CapabilityGroupNonUniformShuffleRelative);
+	const auto result = state.builder.AllocateId();
+	state.builder.AddFunction(op, type, result, ConstantU32(state, spv::ScopeSubgroup), value,
+	                          ConstantU32(state, delta));
+	return result;
+}
+
+static uint32_t EmitRowBroadcast(EmitterState& state, uint32_t type, uint32_t value,
+                                 uint32_t lane_in_row, bool swap_x16, uint32_t fixed_subgroup_size) {
+	state.builder.RequireCapability(spv::CapabilityGroupNonUniformBallot);
+	const auto scope     = ConstantU32(state, spv::ScopeSubgroup);
+	const auto rows      = fixed_subgroup_size / 16u;
+	std::array<uint32_t, 4> b {};
+	for (uint32_t row = 0; row < rows; row++) {
+		const auto src_row = swap_x16 ? (row ^ 1u) : row;
+		b[row]             = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpGroupNonUniformBroadcast, type, b[row], scope, value,
+		                          ConstantU32(state, src_row * 16u + lane_in_row));
+	}
+	const auto subid = EmitSubgroupLocalInvocationId(state);
+	if (rows == 2u) {
+		const auto upper = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), subid,
+		                          ConstantU32(state, 16u));
+		return Select(state, type, upper, b[1], b[0]);
+	}
+	const auto bit4 = Binary(state, spv::OpINotEqual, TypeBool(state),
+	                         Binary(state, spv::OpBitwiseAnd, TypeU32(state), subid,
+	                                ConstantU32(state, 16u)),
+	                         ConstantU32(state, 0u));
+	const auto bit5 = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), subid,
+	                         ConstantU32(state, 32u));
+	const auto lo   = Select(state, type, bit4, b[1], b[0]);
+	const auto hi   = Select(state, type, bit4, b[3], b[2]);
+	return Select(state, type, bit5, hi, lo);
+}
+
+static bool LaneBroadcastAvailable(const ValueEmitContext& ctx);
+
+static std::optional<uint32_t> TryEmitRelativeDppRead(const ValueEmitContext& ctx,
+                                                      const IR::DppMoveFlags& flags, uint32_t type,
+                                                      uint32_t value) {
+	if (flags.dpp8) return std::nullopt;
+	auto&      state   = ctx.state;
+	const auto control = flags.control;
+	if (control >= 0x150u && control <= 0x15fu) {
+		if (!DemonsPcDppPolicy::Applies(DemonsPcDppPolicy::Enabled(), state.program.shader_hash) &&
+		    LaneBroadcastAvailable(ctx)) {
+			const auto fixed = FixedSubgroupSize(state);
+			if (fixed == 32u || fixed == 64u) {
+				return EmitRowBroadcast(state, type, value, control & 0xfu, false, fixed);
+			}
+		}
+		return std::nullopt;
+	}
+	if (!RelativeDppAvailable(ctx)) return std::nullopt;
+	if (control >= 0x101u && control <= 0x10fu) {
+		return EmitRelativeSubgroupShuffle(state, spv::OpGroupNonUniformShuffleDown, type, value,
+		                                   control & 0xfu);
+	}
+	if (control >= 0x111u && control <= 0x11fu) {
+		return EmitRelativeSubgroupShuffle(state, spv::OpGroupNonUniformShuffleUp, type, value,
+		                                   control & 0xfu);
+	}
+	if (control >= 0x121u && control <= 0x12fu) {
+		const auto amount = control & 0xfu;
+		if (amount == 8u) {
+			return EmitRelativeSubgroupShuffle(state, spv::OpGroupNonUniformShuffleXor, type, value,
+			                                   8u);
+		}
+		const auto up   = EmitRelativeSubgroupShuffle(state, spv::OpGroupNonUniformShuffleUp, type,
+		                                              value, amount);
+		const auto down = EmitRelativeSubgroupShuffle(state, spv::OpGroupNonUniformShuffleDown, type,
+		                                              value, 16u - amount);
+		const auto lane = Binary(state, spv::OpBitwiseAnd, TypeU32(state),
+		                         EmitSubgroupLocalInvocationId(state), ConstantU32(state, 15u));
+		const auto ge   = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), lane,
+		                         ConstantU32(state, amount));
+		return Select(state, type, ge, up, down);
+	}
+	if (control == 0x140u) {
+		return EmitRelativeSubgroupShuffle(state, spv::OpGroupNonUniformShuffleXor, type, value,
+		                                   15u);
+	}
+	if (control == 0x141u) {
+		return EmitRelativeSubgroupShuffle(state, spv::OpGroupNonUniformShuffleXor, type, value, 7u);
+	}
+	if (control >= 0x160u && control <= 0x16fu) {
+		const auto mask = control & 0xfu;
+		return mask == 0u ? value
+		                  : EmitRelativeSubgroupShuffle(state, spv::OpGroupNonUniformShuffleXor,
+		                                                type, value, mask);
+	}
+	return std::nullopt;
+}
+
 uint32_t EmitDppMoveU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      state    = ctx.state;
 	const auto flags    = inst.Flags<IR::DppMoveFlags>();
@@ -982,7 +1107,9 @@ uint32_t EmitDppMoveU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 		return EmitNative<spv::OpSelect, IR::Type::U32>(state, active, value,
 		                                                ConstantU32(state, 0));
 	}
-	const auto shuffled = ctx.Shuffle(inst, 0, target.lane);
+	const auto relative = TryEmitRelativeDppRead(ctx, flags, TypeId(state, inst.Arg(0).GetType()),
+	                                             ctx.Arg(inst, 0));
+	const auto shuffled = relative ? *relative : ctx.Shuffle(inst, 0, target.lane);
 	if (flags.fetch_inactive) {
 		return EmitNative<spv::OpSelect, IR::Type::U32>(state, target.valid, shuffled,
 		                                                ConstantU32(state, 0));
@@ -1216,11 +1343,25 @@ uint32_t EmitReadLane(ValueEmitContext& ctx, const IR::Inst& inst) {
 	return ctx.Shuffle(inst, 0, lane);
 }
 
-uint32_t EmitSubgroupUMinU32(ValueEmitContext& ctx, const IR::Inst& inst) {
-	auto& state = ctx.state;
-	auto value = ctx.Arg(inst, 0);
+uint32_t EmitSubgroupReduction(ValueEmitContext& ctx, const IR::Inst& inst) {
+	auto&      state = ctx.state;
+	const auto op    = inst.GetOpcode();
+	auto       value = ctx.Arg(inst, 0);
 	if (ctx.other_half != nullptr) {
-		value = EmitUMin32(state, ctx.HalfArg(inst, 0, 0), ctx.HalfArg(inst, 0, 1));
+		const auto lo = ctx.HalfArg(inst, 0, 0);
+		const auto hi = ctx.HalfArg(inst, 0, 1);
+		switch (op) {
+			case IR::ValueOpcode::SubgroupUMinU32: value = EmitUMin32(state, lo, hi); break;
+			case IR::ValueOpcode::SubgroupUMaxU32: value = EmitUMax32(state, lo, hi); break;
+			case IR::ValueOpcode::SubgroupSMinU32: value = EmitSMin32(state, lo, hi); break;
+			case IR::ValueOpcode::SubgroupSMaxU32: value = EmitSMax32(state, lo, hi); break;
+			case IR::ValueOpcode::SubgroupIAddU32: value = EmitAddU32(state, lo, hi); break;
+			case IR::ValueOpcode::SubgroupBitwiseOrU32: value = EmitOrU32(state, lo, hi); break;
+			case IR::ValueOpcode::SubgroupBitwiseAndU32: value = EmitAndU32(state, lo, hi); break;
+			case IR::ValueOpcode::SubgroupFMinF32: value = EmitFPMin32(state, lo, hi); break;
+			case IR::ValueOpcode::SubgroupFMaxF32: value = EmitFPMax32(state, lo, hi); break;
+			default: ctx.Fail(inst, "unsupported subgroup reduction");
+		}
 	}
 	if (state.subgroup_isolated) {
 		// A one-lane wave reduces to its own value.
@@ -1229,9 +1370,37 @@ uint32_t EmitSubgroupUMinU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	if (!state.device_features.subgroup_arithmetic) {
 		ctx.Fail(inst, "wave reduction needs GroupNonUniformArithmetic");
 	}
+	const auto scope = ConstantU32(state, spv::ScopeSubgroup);
+	if (op == IR::ValueOpcode::SubgroupSMinU32 || op == IR::ValueOpcode::SubgroupSMaxU32) {
+		// SPIR-V OpGroupNonUniformSMin/SMax require a signed integer result and operand type.
+		const auto signed_val = Unary(state, spv::OpBitcast, TypeI32(state), value);
+		const auto reduced    = state.builder.AllocateId();
+		state.builder.AddFunction(
+		    op == IR::ValueOpcode::SubgroupSMinU32 ? spv::OpGroupNonUniformSMin
+		                                           : spv::OpGroupNonUniformSMax,
+		    TypeI32(state), reduced, scope, spv::GroupOperationReduce, signed_val);
+		return Unary(state, spv::OpBitcast, TypeU32(state), reduced);
+	}
+	spv::Op  spv_op = spv::OpGroupNonUniformUMin;
+	uint32_t type   = TypeU32(state);
+	switch (op) {
+		case IR::ValueOpcode::SubgroupUMinU32: spv_op = spv::OpGroupNonUniformUMin; break;
+		case IR::ValueOpcode::SubgroupUMaxU32: spv_op = spv::OpGroupNonUniformUMax; break;
+		case IR::ValueOpcode::SubgroupIAddU32: spv_op = spv::OpGroupNonUniformIAdd; break;
+		case IR::ValueOpcode::SubgroupBitwiseOrU32: spv_op = spv::OpGroupNonUniformBitwiseOr; break;
+		case IR::ValueOpcode::SubgroupBitwiseAndU32: spv_op = spv::OpGroupNonUniformBitwiseAnd; break;
+		case IR::ValueOpcode::SubgroupFMinF32:
+			spv_op = spv::OpGroupNonUniformFMin;
+			type   = TypeF32(state);
+			break;
+		case IR::ValueOpcode::SubgroupFMaxF32:
+			spv_op = spv::OpGroupNonUniformFMax;
+			type   = TypeF32(state);
+			break;
+		default: ctx.Fail(inst, "unsupported subgroup reduction");
+	}
 	const auto result = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpGroupNonUniformUMin, TypeU32(state), result,
-	                          ConstantU32(state, spv::ScopeSubgroup), spv::GroupOperationReduce, value);
+	state.builder.AddFunction(spv_op, type, result, scope, spv::GroupOperationReduce, value);
 	return result;
 }
 
@@ -1249,6 +1418,47 @@ uint32_t EmitWriteLane(ValueEmitContext& ctx, const IR::Inst& inst) {
 uint32_t EmitPermlane16U32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      state     = ctx.state;
 	const auto flags     = inst.Flags<IR::PermlaneFlags>();
+	if (!MayLackLanes(state)) {
+		const auto s0 = inst.Arg(1).Resolve();
+		const auto s1 = inst.Arg(2).Resolve();
+		if (s0.IsImmediate() && s1.IsImmediate() && s0.GetType() == IR::Type::U32 &&
+		    s1.GetType() == IR::Type::U32) {
+			const auto sel0 = s0.U32();
+			const auto sel1 = s1.U32();
+			// Identity permute within each 16-lane row: either a no-op or xor 16.
+			if (sel0 == 0x76543210u && sel1 == 0xfedcba98u &&
+			    RelativeSubgroupShuffleAvailable(ctx)) {
+				const auto val      = ctx.Arg(inst, 0);
+				const auto shuffled = flags.x16
+				                          ? EmitRelativeSubgroupShuffle(
+				                                state, spv::OpGroupNonUniformShuffleXor,
+				                                TypeU32(state), val, 16u)
+				                          : val;
+				if (flags.fetch_inactive) return shuffled;
+				const auto exec        = ctx.Arg(inst, 3);
+				const auto source_exec = flags.x16
+				                             ? EmitRelativeSubgroupShuffle(
+				                                   state, spv::OpGroupNonUniformShuffleXor,
+				                                   TypeBool(state), exec, 16u)
+				                             : exec;
+				return Select(state, TypeU32(state), source_exec, shuffled, ConstantU32(state, 0));
+			}
+			// Uniform-nibble permute (e.g. -1, -1 reading lane 15 of the opposite row): use constant
+			// broadcasts per 16-lane row instead of a generic shuffle rotate loop.
+			const auto lane_in_row = sel0 & 0xfu;
+			if (sel0 == sel1 && sel0 == lane_in_row * 0x11111111u && LaneBroadcastAvailable(ctx)) {
+				if (const auto fixed = FixedSubgroupSize(state); fixed == 32u || fixed == 64u) {
+					const auto shuffled = EmitRowBroadcast(state, TypeU32(state), ctx.Arg(inst, 0),
+					                                       lane_in_row, flags.x16, fixed);
+					if (flags.fetch_inactive) return shuffled;
+					const auto source_exec = EmitRowBroadcast(
+					    state, TypeBool(state), ctx.Arg(inst, 3), lane_in_row, flags.x16, fixed);
+					return Select(state, TypeU32(state), source_exec, shuffled,
+					              ConstantU32(state, 0));
+				}
+			}
+		}
+	}
 	const auto subid     = EmitSubgroupLocalInvocationId(state);
 	const auto row       = state.builder.AllocateId();
 	const auto row_value = state.builder.AllocateId();

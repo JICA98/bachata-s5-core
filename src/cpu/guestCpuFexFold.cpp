@@ -26,7 +26,7 @@ void EnableAddressFold(uint64_t mask) {
 	if (runtime.syscalls == nullptr) {
 		return; // translator not started yet: nothing compiled to drop
 	}
-	const auto* frame = Fex::g_hle_frame;
+	const auto* frame = Fex::HleFrameSlot();
 	auto*       thread  = frame != nullptr ? frame->Thread : nullptr;
 	constexpr uint64_t kAllGuestCode = uint64_t {1} << 47;
 	runtime.syscalls->TM.InvalidateGuestCodeRange(thread, 0, kAllGuestCode);

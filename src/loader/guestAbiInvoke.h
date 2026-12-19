@@ -51,7 +51,15 @@ struct HleManualThunk : std::false_type {};
 // KYTY_HLE_TRACE (diagnostics): see InvokeWith.
 namespace HleTrace {
 // Read lazily: --env applies after static initialisation.
-bool Enabled();
+inline std::atomic<int8_t> g_enabled {-1};
+[[gnu::noinline]] bool InitEnabled();
+inline bool Enabled() noexcept {
+	const int8_t cached = g_enabled.load(std::memory_order_relaxed);
+	if (cached >= 0) [[likely]] {
+		return cached != 0;
+	}
+	return InitEnabled();
+}
 // True for the first calls of a function (its own counter), up to the limit.
 bool Take(std::atomic<uint32_t>& counter);
 void Log(const char* function, uint64_t a0, uint64_t a1, uint64_t a2, bool has_result, uint64_t result);

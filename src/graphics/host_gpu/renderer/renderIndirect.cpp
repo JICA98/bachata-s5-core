@@ -48,6 +48,7 @@ constexpr uint32_t ModeDispatchClamp  = 2;
 constexpr uint32_t ModeDsBufferClear = 3;
 constexpr uint32_t ModeWriteDescriptorGate = 4;
 constexpr uint32_t ModeNativeMesh = 5;
+constexpr uint32_t ModeDsHalfRatePack = 6;
 
 // Mirrors the push constants of indirect_draw_fixup.comp.
 struct FixupParams {
@@ -193,7 +194,9 @@ IndirectDrawFixup::Sources IndirectDrawFixup::AcquireSources(const IndirectDrawA
 	Sources sources;
 	const auto [records, records_offset] = cache.ObtainBuffer(args.args_addr, size, false);
 	EXIT_IF(records == nullptr);
-	sources.args = records->BufferDeviceAddress() + records_offset;
+	sources.args        = records->BufferDeviceAddress() + records_offset;
+	sources.args_buffer = records->Handle();
+	sources.args_offset = records_offset;
     using namespace DemonsPrelightTrace;
     if(command_seq&&size<=4096&&size%4==0){
         const auto words=ReadNativeWords(m_context,records->Handle(),records_offset,uint32_t(size/4));
@@ -208,7 +211,9 @@ IndirectDrawFixup::Sources IndirectDrawFixup::AcquireSources(const IndirectDrawA
 		const auto [count, count_offset] =
 		    cache.ObtainBuffer(args.count_addr, sizeof(uint32_t), false);
 		EXIT_IF(count == nullptr);
-		sources.count = count->BufferDeviceAddress() + count_offset;
+		sources.count        = count->BufferDeviceAddress() + count_offset;
+		sources.count_buffer = count->Handle();
+		sources.count_offset = count_offset;
         if(command_seq){
             const auto words=ReadNativeWords(m_context,count->Handle(),count_offset,1);
             DemonsPrelightTrace::Record({{"kind","indirect_count"},{"command",command_seq},
@@ -233,35 +238,26 @@ IndirectDrawFixup::Output IndirectDrawFixup::Dispatch(CommandBuffer& buffer, uin
 	}
 	auto& fixup       = *static_cast<FixupParams*>(params);
 	fixup.destination = output.address;
+	const bool prev_compute_drained = buffer.ComputeBarrierJustEmitted();
 	const auto command = buffer.Handle();
 	// Guest records were written by earlier shaders or copies of this command buffer; a reused
 	// ring range was read by earlier indirect draws.
-	vk::MemoryBarrier before {};
-	before.srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite |
-	                       vk::AccessFlagBits::eIndirectCommandRead | vk::AccessFlagBits::eShaderRead;
-	// PPSA01341 may generate GPU indirect dispatch records through a
-	// color/depth attachment aliased into the guest argument buffer. Shader
-	// and transfer writes alone do not make such an attachment producer
-	// available to this shader-buffer-address fix-up. This is strictly the
-	// Demon's Souls indirect-dispatch path; don't globally serialize draws.
-	static const bool ds_gpu_indirect = [] {
-		const char* value = std::getenv("KYTY_DS_GPU_ZERO_INDIRECT");
-		return value && value[0] == '1' && value[1] == '\0';
-	}();
-	if ((ds_gpu_indirect && fixup.mode == ModeDispatchClamp) ||
-        DemonsCausalMatrix::Mode()==DemonsCausalMatrix::GpuBarrier) {
-		before.srcAccessMask |= vk::AccessFlagBits::eColorAttachmentWrite |
-		                        vk::AccessFlagBits::eDepthStencilAttachmentWrite;
+	if (!prev_compute_drained) {
+		vk::MemoryBarrier before {};
+		// Full memory barrier so the following indirect consumer can elide a redundant
+		// ShaderWriteHazardBarrier without paying an extra WFI stall.
+		before.srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+		if (DemonsCausalMatrix::Mode() == DemonsCausalMatrix::GpuBarrier) {
+			static std::atomic_uint32_t logs {0};
+			if (logs.fetch_add(1, std::memory_order_relaxed) < 16)
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "[DS_MATRIX_GPU_BARRIER] mode=C2 fixup_mode={} groups={}\n", fixup.mode, groups));
+		}
+		before.dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite;
+		command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+		                        vk::PipelineStageFlagBits::eComputeShader, {}, 1, &before, 0, nullptr,
+		                        0, nullptr);
 	}
-	if(DemonsCausalMatrix::Mode()==DemonsCausalMatrix::GpuBarrier) {
-        static std::atomic_uint32_t logs{0};
-        if(logs.fetch_add(1,std::memory_order_relaxed)<16)
-            Log::WriteToConsoleAndLog(fmt::format("[DS_MATRIX_GPU_BARRIER] mode=C2 fixup_mode={} groups={}\n",fixup.mode,groups));
-    }
-	before.dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite;
-	command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
-	                        vk::PipelineStageFlagBits::eComputeShader, {}, 1, &before, 0, nullptr,
-	                        0, nullptr);
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_pipeline);
 	command.pushConstants(m_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(FixupParams),
 	                      params);
@@ -270,12 +266,14 @@ IndirectDrawFixup::Output IndirectDrawFixup::Dispatch(CommandBuffer& buffer, uin
 	buffer.MarkGpu("indirect-fixup");
 	// Draws and dispatches read the commands; emulated mesh stages read their record.
 	vk::MemoryBarrier after {};
-	after.srcAccessMask = vk::AccessFlagBits::eShaderWrite;
-	after.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead | vk::AccessFlagBits::eShaderRead;
+	after.srcAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite;
+	after.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead | vk::AccessFlagBits::eShaderRead |
+	                      vk::AccessFlagBits::eShaderWrite;
 	vk::PipelineStageFlags consumers = vk::PipelineStageFlagBits::eDrawIndirect | vk::PipelineStageFlagBits::eComputeShader;
 	if (fixup.mode == ModeNativeMesh) consumers |= vk::PipelineStageFlagBits::eMeshShaderEXT;
 	command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader, consumers,
 	                        {}, 1, &after, 0, nullptr, 0, nullptr);
+	buffer.NoteIndirectFixupBarrier();
 	return {.buffer = output.buffer, .offset = output.offset, .address = output.address};
 }
 
@@ -301,6 +299,17 @@ IndirectDrawFixup::DispatchRecord IndirectDrawFixup::RecordWriteDescriptorGate(C
 	const auto output = Dispatch(buffer, sizeof(vk::DispatchIndirectCommand), &params, 1,
 	                            m_write_descriptor_command.get());
 	return {.buffer = output.buffer, .offset = output.offset};
+}
+
+void IndirectDrawFixup::RecordDsHalfRatePack(CommandBuffer& buffer, vk::DeviceAddress args,
+                                             Buffer& retrace, uint32_t pack_word) {
+	EXIT_IF(args == 0);
+	FixupParams params {};
+	params.source       = args;
+	params.stride_words = pack_word;
+	params.max_count    = 1;
+	params.mode         = ModeDsHalfRatePack;
+	(void)Dispatch(buffer, 16u, &params, 1, &retrace);
 }
 
 IndirectDrawFixup::Records IndirectDrawFixup::Record(CommandBuffer& buffer,
@@ -683,6 +692,16 @@ IndirectDrawFixup::MeshRecords IndirectDrawFixup::RecordNativeMesh(CommandBuffer
 }
 
 void IndirectDrawFixup::Draw(vk::CommandBuffer pass, const Records& records, bool indexed) const {
+	if (records.count_buffer != nullptr) {
+		if (indexed) {
+			pass.drawIndexedIndirectCount(records.buffer, records.offset, records.count_buffer,
+			                              records.count_offset, records.count, records.stride);
+		} else {
+			pass.drawIndirectCount(records.buffer, records.offset, records.count_buffer,
+			                       records.count_offset, records.count, records.stride);
+		}
+		return;
+	}
 	const auto draws = m_multi_draw ? 1u : records.count;
 	const auto count = m_multi_draw ? records.count : 1u;
 	for (uint32_t i = 0; i < draws; i++) {

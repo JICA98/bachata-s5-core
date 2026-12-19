@@ -201,12 +201,76 @@ public:
 		}
 		return out;
 	}
-    [[nodiscard]] uint64_t MappingEpoch() {
+    [[nodiscard]] uint64_t MappingEpoch() const noexcept {
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
-        const std::shared_lock lock(m_mutex);
-        return m_mapping_epoch;
+        return m_mapping_epoch.load(std::memory_order_acquire);
 #else
         return 0;
+#endif
+    }
+
+    [[nodiscard]] uint64_t Seqlock() const noexcept {
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+        return m_seqlock.load(std::memory_order_acquire);
+#else
+        return 0;
+#endif
+    }
+
+    // Resolves a 4 KiB aligned guest page to its host backing pointer if the whole page lies in one
+    // contiguous mapping. Caller validates reads against Seqlock() == out_seq.
+    [[nodiscard]] const uint8_t* TryResolveBackingPage(uint64_t page_vaddr, uint64_t& out_seq) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+        if (!IsAvailable() || (page_vaddr & 4095u) != 0u || UINT64_MAX - page_vaddr < 4096u) {
+            return nullptr;
+        }
+#if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
+        if (g_test_backing_read != nullptr) {
+            return nullptr;
+        }
+#endif
+        constexpr uint64_t PageSize = 4096u;
+        auto& hints = BackingHintsSlot();
+        const auto seq1 = m_seqlock.load(std::memory_order_acquire);
+        if ((seq1 & 1u) == 0u) {
+            if (const auto* entry = hints.FindIf(seq1, [&](const MapEntry& m) {
+                    return Common::RangeContains(m.vaddr, m.size, page_vaddr, PageSize);
+                })) {
+                const auto offset = entry->backing_offset + (page_vaddr - entry->vaddr);
+                if (RangeOk(offset, PageSize)) {
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    if (m_seqlock.load(std::memory_order_relaxed) == seq1) {
+                        out_seq = seq1;
+                        return m_backing_base + offset;
+                    }
+                }
+            }
+        }
+        std::shared_lock lock(m_mutex);
+        const auto seq_locked = m_seqlock.load(std::memory_order_relaxed);
+        if ((seq_locked & 1u) != 0u) {
+            return nullptr;
+        }
+        auto first = m_maps.upper_bound(page_vaddr);
+        if (first == m_maps.begin()) {
+            return nullptr;
+        }
+        --first;
+        if (Common::RangeContains(first->second.vaddr, first->second.size, page_vaddr, PageSize)) {
+            const auto& entry  = first->second;
+            const auto  offset = entry.backing_offset + (page_vaddr - entry.vaddr);
+            if (!RangeOk(offset, PageSize)) {
+                return nullptr;
+            }
+            hints.Put(seq_locked, entry.vaddr, entry.size, entry);
+            out_seq = seq_locked;
+            return m_backing_base + offset;
+        }
+        return nullptr;
+#else
+        (void)page_vaddr;
+        out_seq = 0;
+        return nullptr;
 #endif
     }
 
@@ -306,6 +370,36 @@ public:
 		if (!IsAvailable() || data == nullptr || size == 0 || UINT64_MAX - vaddr < size) {
 			return false;
 		}
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+		// Lock-free seqlock fast path: m_backing_base stays mapped for the lifetime of the store,
+		// so a concurrent remap cannot fault; a changed seqlock retries under m_mutex.
+		static const bool fast = [] {
+			const char* v = std::getenv("KYTY_DS_LOOKUP_FAST");
+			return v && v[0] == '1' && v[1] == '\0';
+		}();
+		auto& hints = BackingHintsSlot();
+		if (fast
+#if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
+		    && g_test_backing_read == nullptr
+#endif
+		) {
+			const auto seq1 = m_seqlock.load(std::memory_order_acquire);
+			if ((seq1 & 1u) == 0u) {
+				if (const auto* entry = hints.FindIf(seq1, [&](const MapEntry& m) {
+				        return Common::RangeContains(m.vaddr, m.size, vaddr, size);
+				    })) {
+					const auto offset = entry->backing_offset + (vaddr - entry->vaddr);
+					if (RangeOk(offset, size)) {
+						std::memcpy(data, m_backing_base + offset, size);
+						std::atomic_thread_fence(std::memory_order_acquire);
+						if (m_seqlock.load(std::memory_order_relaxed) == seq1) {
+							return true;
+						}
+					}
+				}
+			}
+		}
+#endif
 
 		std::shared_lock lock(m_mutex);
 #if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
@@ -314,15 +408,9 @@ public:
 		}
 #endif
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
-		// The shared lock also guards mapping generation. Hints contain copied
-		// metadata, not an iterator or guest bytes, and cannot survive a remap.
-		static const bool fast = [] {
-			const char* v = std::getenv("KYTY_DS_LOOKUP_FAST");
-			return v && v[0] == '1' && v[1] == '\0';
-		}();
-		static thread_local Common::VersionedLookupMemo<MapEntry> hints;
+		const auto seq_locked = m_seqlock.load(std::memory_order_relaxed);
 		if (fast) {
-			if (const auto* entry = hints.FindIf(m_mapping_epoch, [&](const MapEntry& m) {
+			if (const auto* entry = hints.FindIf(seq_locked, [&](const MapEntry& m) {
 			    return Common::RangeContains(m.vaddr, m.size, vaddr, size);
 			})) {
 			    const auto offset = entry->backing_offset + (vaddr - entry->vaddr);
@@ -343,7 +431,7 @@ public:
 			const auto& entry = first->second;
 			const auto offset = entry.backing_offset + (vaddr - entry.vaddr);
 			if (!RangeOk(offset, size)) return false;
-			hints.Put(m_mapping_epoch, entry.vaddr, entry.size, entry);
+			hints.Put(seq_locked, entry.vaddr, entry.size, entry);
 			std::memcpy(data, m_backing_base + offset, size);
 			return true;
 		}
@@ -443,8 +531,10 @@ public:
 		if (mapped == nullptr || reinterpret_cast<uint64_t>(mapped) != vaddr) {
 			return false;
 		}
+		m_seqlock.fetch_add(1u, std::memory_order_release);
 		RemoveMappingsUnlocked(vaddr, size);
 		EXIT_IF(!m_maps.emplace(vaddr, MapEntry {vaddr, size, backing_offset, mode}).second);
+		m_seqlock.fetch_add(1u, std::memory_order_release);
 		SetFailure(failure_reason, FailureReason::None);
 		return true;
 #endif
@@ -605,7 +695,9 @@ public:
 		}
 
 		std::lock_guard lock(m_mutex);
+		m_seqlock.fetch_add(1u, std::memory_order_release);
 		RemoveMappingsUnlocked(vaddr, size);
+		m_seqlock.fetch_add(1u, std::memory_order_release);
 
 		if (placeholder_preserved != nullptr) {
 			*placeholder_preserved = true;
@@ -670,7 +762,8 @@ private:
 	void RemoveMappingsUnlocked(uint64_t vaddr, uint64_t size) {
 		// All Linux map replacement / unmap mutations use this helper under
 		// m_mutex. Globally unique generations also protect TLS across stores.
-		m_mapping_epoch = s_next_mapping_epoch.fetch_add(1, std::memory_order_relaxed);
+		m_mapping_epoch.store(s_next_mapping_epoch.fetch_add(1, std::memory_order_relaxed),
+		                      std::memory_order_release);
 		const auto end = vaddr + size;
 		auto       it = m_maps.upper_bound(vaddr);
 		if (it != m_maps.begin()) {
@@ -857,7 +950,12 @@ private:
 	std::map<uint64_t, MapEntry> m_maps;
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 	inline static std::atomic<uint64_t> s_next_mapping_epoch{1};
-	uint64_t m_mapping_epoch = s_next_mapping_epoch.fetch_add(1, std::memory_order_relaxed);
+	struct BackingHintsTag {};
+	static Common::VersionedLookupMemo<MapEntry, 16>& BackingHintsSlot() noexcept {
+		return Common::FastTls::Slot<Common::VersionedLookupMemo<MapEntry, 16>, BackingHintsTag>::Get();
+	}
+	std::atomic<uint64_t> m_seqlock {2u};
+	std::atomic<uint64_t> m_mapping_epoch {s_next_mapping_epoch.fetch_add(1, std::memory_order_relaxed)};
 #endif
 };
 
@@ -920,7 +1018,11 @@ public:
 	[[nodiscard]] uint64_t GetBackingBase() const { return m_backing->GetBackingBase(); }
 	[[nodiscard]] uint64_t GetBackingSize() const { return m_backing->GetBackingSize(); }
 	[[nodiscard]] auto DataExtents() const { return m_backing->DataExtents(); }
-    [[nodiscard]] uint64_t BackingMappingEpoch() { return m_backing->MappingEpoch(); }
+    [[nodiscard]] uint64_t BackingMappingEpoch() const noexcept { return m_backing->MappingEpoch(); }
+    [[nodiscard]] uint64_t BackingSeqlock() const noexcept { return m_backing->Seqlock(); }
+    [[nodiscard]] const uint8_t* TryResolveBackingPage(uint64_t page_vaddr, uint64_t& out_seq) {
+        return m_backing->TryResolveBackingPage(page_vaddr, out_seq);
+    }
 
 
 

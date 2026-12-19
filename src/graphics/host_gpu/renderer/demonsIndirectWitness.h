@@ -21,8 +21,7 @@ using namespace DemonsIndirectWitnessPolicy;
 using Json=nlohmann::json;
 struct Target { uint64_t address=0,bytes=0,stream_id=0; };
 inline bool Enabled(){
-    return DemonsCausalMatrix::Mode()==DemonsCausalMatrix::Trace &&
-        Config::GetShaderDumpFolder().filename()=="ds-lighting-dumps";
+    return DemonsCausalMatrix::Mode()==DemonsCausalMatrix::Trace && Config::IsDsLightingDump();
 }
 inline std::filesystem::path Folder(){return Config::GetShaderDumpFolder()/"queue-state";}
 struct AtomicTarget {

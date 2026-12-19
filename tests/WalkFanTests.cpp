@@ -464,10 +464,10 @@ void TestSinkSubmitsPendingAtScopeEnd() {
 	Fan::PrewalkList        list;
 	std::vector<std::shared_ptr<Fan::WalkJob>> jobs;
 	{
-		const Fan::ScopedList sink(Fan::t_walk_sink, &list);
+		const Fan::ScopedList sink(Fan::WalkSinkSlot(), &list);
 		for (int i = 0; i < 3; i++) {
 			jobs.push_back(MakeJob(chain, user, gpu));
-			Fan::t_walk_sink->PushPending(jobs.back());
+			Fan::WalkSinkSlot()->PushPending(jobs.back());
 		}
 	}
 	Fan::Pool().Quiesce();

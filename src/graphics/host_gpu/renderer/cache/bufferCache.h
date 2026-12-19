@@ -88,9 +88,20 @@ public:
 	// --fault-window: after a CPU write fault, also make the clean tracked pages of the
 	// surrounding window writable (see MemoryTracker::MarkCleanPagesCpuModified).
 	uint32_t               OpenWriteWindow(uint64_t vaddr, uint64_t size) {
-		return m_memory_tracker.MarkCleanPagesCpuModified(Kernel::AddressFold::Fold(vaddr), size);
+		const uint64_t folded  = Kernel::AddressFold::Fold(vaddr);
+		const uint32_t changed = m_memory_tracker.MarkCleanPagesCpuModified(folded, size);
+		if (changed != 0u && m_stream_overlays.MayOverlap(folded, size)) {
+			InvalidateCleanStreamOverlays(folded, size);
+		}
+		return changed;
 	}
 	void                   ReadMemory(uint64_t vaddr, uint64_t size, bool is_write = false);
+	// Back-thread-safe preparation before writing an EOP label to guest memory: avoids
+	// SendCommandSync deadlock if a page ever became GPU-modified before a queued R_RELEASE_MEM.
+	void                   PrepareCpuWriteOnBack(uint64_t folded, uint64_t size);
+	[[nodiscard]] bool     MayHaveStreamOverlay(uint64_t addr, uint64_t size) const noexcept {
+		return m_stream_overlays.MayOverlap(addr, size);
+	}
 	// Serial SRT only. Reads completed native bytes while preserving backing
 	// and page ownership. Opt-ins allow atom-aligned invalidation and an earlier
 	// submitted writer wait when the rest of the page needs a newer tick.
@@ -114,6 +125,29 @@ public:
         ExactSmallProducer::MappingStamp mapping,const vk::DescriptorBufferInfo& bound,
         uint32_t adjustment,const ExactSmallProducer::SourceAvailability& availability = {},
         bool canonical_period796 = false);
+    // Lazy mirror for large copies of ExactSmallProducer::Shader (e.g., 4 MiB 0x207b00000)
+    // and inline-snapshotted mirror for small copies (<= 256 words, e.g., 0x20fa7f200),
+    // serving CPU SRT reads without GPU timeline waits.
+    [[nodiscard]] bool ArmLargeExactCopy(uint64_t src_addr, uint64_t dst_addr,
+                                         uint32_t src_words, uint32_t dst_words,
+                                         uint32_t count, uint32_t period, uint64_t writer_tick,
+                                         std::span<const uint32_t> small_src_snapshot = {});
+    [[nodiscard]] bool TryReadLargeExactCopy(uint64_t address, void* data, uint64_t bytes);
+    // Render-pass-preserving host-coherent stream overlay bypass for ExactSmallProducer::Shader:
+    // executes small word copies on the CPU into an immutable SmallReadStream slice without
+    // ending the active Vulkan render pass, serving subsequent read-only ObtainBuffer calls
+    // directly from the stream and flushing coalesced backing copies before submit / BDA / writes.
+    [[nodiscard]] bool TryBypassExactSmallProducer(uint64_t src_addr, uint64_t dst_addr,
+                                                   uint64_t par_addr, uint32_t src_words,
+                                                   uint32_t dst_words, uint32_t thread_group_x);
+    [[nodiscard]] bool TryBypassSmallFillProducer(uint64_t srt_addr,
+                                                  std::span<const uint32_t> expected_vsharp,
+                                                  uint32_t thread_group_x);
+    [[nodiscard]] bool TryReadStreamOverlay(uint64_t address, void* data, uint64_t bytes);
+    void               FlushStreamOverlays(uint64_t vaddr, uint64_t size, bool invalidate_cpu_copy);
+    void               FlushAllStreamOverlaysForSubmit();
+    [[nodiscard]] const char* ExplainLargeCopyMiss(uint64_t address, uint64_t bytes,
+                                                   uint64_t expected_writer) const;
     [[nodiscard]] bool TryReadExactProducer(uint64_t address, void* data, uint64_t bytes,
                                             uint64_t shader,bool ordinary_matrix_run=false);
     // SRT-only immutable source bytes, never guest backing or a native
@@ -129,6 +163,12 @@ public:
 	[[nodiscard]] bool CanPreserveDeferredBuffer(uint64_t address,uint64_t size);
 	[[nodiscard]] std::shared_ptr<const NativeSrtSnapshot> CaptureNativeShaderWords(
 	    std::span<const uint32_t> flat, std::span<const NativeSrtWord> words);
+	// Back-thread resolution of Front-staged deferred SRT leaf words: copies GPU-dirty words
+	// directly via vkCmdUpdateBuffer + vkCmdCopyBuffer, and patches any CPU-readable words into
+	// `patched_flat` (returning null if every word is CPU-readable so caller uses NativeUpload).
+	[[nodiscard]] std::shared_ptr<const NativeSrtSnapshot> CaptureDeferredNativeShaderWords(
+	    std::span<const uint32_t> flat, std::span<const NativeSrtWord> words,
+	    std::vector<uint32_t>& patched_flat);
 	// KYTY_GUEST_READ_WAIT (live knob guest_rb; default on for Android, =0 opts out): a guest
 	// thread's read fault waits for the GPU writer of the page itself, so the GPU thread only
 	// copies the bytes (see ReadMemory).
@@ -204,6 +244,9 @@ public:
 	// While an asynchronous GPU readback is awaiting publication, the exact
 	// GPU-dirty ledger may be empty even though guest backing is still stale.
 	[[nodiscard]] bool HasPendingBackingPublication(uint64_t vaddr, uint64_t size) const;
+	[[nodiscard]] bool HasAnyPendingBackingPublication() const noexcept {
+		return m_has_pending_publications.load(std::memory_order_acquire);
+	}
 	// Bumped whenever bytes become GPU-written (GPU thread): a page seen without GPU-written
 	// bytes stays so while this is unchanged.
 	[[nodiscard]] uint64_t UnregisterEpoch() const noexcept { return m_unregister_epoch; }
@@ -402,6 +445,320 @@ private:
 	RangeSet                                          m_gpu_modified_ranges;
     UntouchedSrtRegions m_untouched_srt;
     ExactSmallProducer::ReadTable m_exact_producer_reads;
+    struct LargeCopyRecord {
+        uint64_t                         dst_addr         = 0;
+        uint64_t                         dst_bytes        = 0;
+        uint64_t                         src_addr         = 0;
+        uint64_t                         src_bytes        = 0;
+        uint32_t                         count            = 0;
+        uint32_t                         period           = 0;
+        uint64_t                         writer           = 0;
+        ExactSmallProducer::MappingStamp mapping {};
+        uint64_t                         src_dirty_mask   = 0;
+        uint32_t                         src_bucket_shift = 12;
+    };
+    struct SmallCopyMeta {
+        uint64_t dst_addr  = 0;
+        uint64_t dst_bytes = 0;
+        uint64_t writer    = 0;
+    };
+    struct SmallCopyRecord {
+        static constexpr uint32_t MaxWords = 256u;
+        uint64_t                         dst_addr           = 0;
+        uint64_t                         dst_bytes          = 0;
+        uint32_t                         count              = 0;
+        uint32_t                         period             = 0;
+        uint64_t                         writer             = 0;
+        ExactSmallProducer::MappingStamp mapping {};
+        uint32_t                         src_snapshot_words = 0;
+        std::array<uint32_t, MaxWords>   src_snapshot {};
+    };
+    struct LargeCopyTable {
+        // Dedicated 64-slot pool for large descriptor/buffer copies (> 256 words, e.g. 0x207b00000)
+        // with per-bucket src dirty tracking, plus 256 inline-snapshotted slots for small copies
+        // (<= 256 words, e.g. 0x20fa7f200). Compact small_meta (6 KiB vs 276 KiB) + MRU hints
+        // keep TryReadLargeExactCopy O(1) on L1 cache instead of striding 1 KiB per slot.
+        std::array<LargeCopyRecord, 64>  large_entries {};
+        std::array<SmallCopyMeta, 256>   small_meta {};
+        std::array<SmallCopyRecord, 256> small_entries {};
+        size_t                           large_active = 0;
+        size_t                           small_active = 0;
+        size_t                           large_evict  = 0;
+        size_t                           small_evict  = 0;
+        mutable uint32_t                 last_large   = 0;
+        mutable uint32_t                 last_small   = 0;
+        uint64_t                         min_dst      = UINT64_MAX;
+        uint64_t                         max_dst      = 0;
+        // 1 MiB chunk bloom filter: rejects non-LargeCopy regions (like 0x208880010 / 0x20ed7fcb0)
+        // in 2 instructions without acquiring m_gpu_modified_mutex or scanning tables.
+        std::atomic<uint64_t>            mb_bloom {0};
+        // Seqlock generation: odd while mutating, even when stable. Bumped on every
+        // ArmLargeExactCopy, TaintSrc, and EvictCoveredDst so TryReadLargeExactCopy's
+        // lock-free verified-page cache stays 100% coherent without taking shared_lock.
+        std::atomic<uint64_t>            generation {2};
+        static constexpr uint64_t MbBit(uint64_t addr) noexcept {
+            const uint64_t chunk = addr >> 20u;
+            return uint64_t {1u} << ((chunk ^ (chunk >> 6u)) & 63u);
+        }
+        static uint64_t RangeBloom(uint64_t addr, uint64_t bytes) noexcept {
+            if (!bytes) return 0u;
+            const uint64_t c0 = addr >> 20u;
+            const uint64_t c1 = (addr + bytes - 1u) >> 20u;
+            if (c1 - c0 >= 63u) return ~uint64_t {0};
+            uint64_t mask = 0u;
+            for (uint64_t c = c0; c <= c1; ++c) {
+                mask |= uint64_t {1u} << ((c ^ (c >> 6u)) & 63u);
+            }
+            return mask;
+        }
+        void RebuildBloom() noexcept {
+            uint64_t mask = 0u;
+            if (large_active) {
+                for (const auto& r: large_entries) {
+                    if (r.writer) mask |= RangeBloom(r.dst_addr, r.dst_bytes);
+                }
+            }
+            if (small_active) {
+                for (const auto& m: small_meta) {
+                    if (m.writer) mask |= RangeBloom(m.dst_addr, m.dst_bytes);
+                }
+            }
+            mb_bloom.store(mask, std::memory_order_release);
+        }
+        void BeginMutate() noexcept { generation.fetch_add(1u, std::memory_order_acq_rel); }
+        void EndMutate() noexcept { generation.fetch_add(1u, std::memory_order_release); }
+        [[nodiscard]] bool Active() const noexcept { return (large_active | small_active) != 0; }
+        void NoteDstRange(uint64_t addr, uint64_t bytes) noexcept {
+            if (addr < min_dst) min_dst = addr;
+            const uint64_t end = bytes <= UINT64_MAX - addr ? addr + bytes : UINT64_MAX;
+            if (end > max_dst) max_dst = end;
+            mb_bloom.fetch_or(RangeBloom(addr, bytes), std::memory_order_release);
+        }
+        void TaintSrc(uint64_t address, uint64_t bytes) noexcept {
+            if (!large_active) return;
+            const bool whole = !bytes || bytes > UINT64_MAX - address;
+            const uint64_t end = whole ? UINT64_MAX : address + bytes;
+            bool changed = false;
+            for (auto& r: large_entries) {
+                if (!r.writer) continue;
+                const uint64_t src_end = r.src_addr + r.src_bytes;
+                if (!whole && (end <= r.src_addr || address >= src_end)) continue;
+                if (!changed) {
+                    BeginMutate();
+                    changed = true;
+                }
+                if (whole) {
+                    r.writer = 0;
+                    --large_active;
+                    continue;
+                }
+                const uint64_t ov_begin = std::max(address, r.src_addr) - r.src_addr;
+                const uint64_t ov_end   = std::min(end, src_end) - r.src_addr;
+                const uint32_t b0 = static_cast<uint32_t>(std::min<uint64_t>(ov_begin >> r.src_bucket_shift, 63u));
+                const uint32_t b1 = static_cast<uint32_t>(std::min<uint64_t>((ov_end - 1u) >> r.src_bucket_shift, 63u));
+                const uint64_t mask = (~uint64_t {0} >> (63u - (b1 - b0))) << b0;
+                r.src_dirty_mask |= mask;
+                if (r.src_dirty_mask == ~uint64_t {0}) {
+                    r.writer = 0;
+                    --large_active;
+                }
+            }
+            if (changed) {
+                RebuildBloom();
+                EndMutate();
+            }
+        }
+        // Only evict older records completely covered by the new destination range;
+        // partial sub-range patches coexist safely because TryReadLargeExactCopy matches
+        // exact per-byte HasExactProducerWriter(address, bytes, r.writer).
+        void EvictCoveredDst(uint64_t address, uint64_t bytes) noexcept {
+            if (!Active()) return;
+            const bool whole = !bytes || bytes > UINT64_MAX - address;
+            const uint64_t end = whole ? UINT64_MAX : address + bytes;
+            bool changed = false;
+            if (large_active) {
+                for (auto& r: large_entries) {
+                    if (!r.writer) continue;
+                    if (whole || (address <= r.dst_addr && end >= r.dst_addr + r.dst_bytes)) {
+                        if (!changed) { BeginMutate(); changed = true; }
+                        r.writer = 0;
+                        --large_active;
+                    }
+                }
+            }
+            if (small_active) {
+                for (size_t i = 0; i < small_meta.size(); ++i) {
+                    auto& m = small_meta[i];
+                    if (!m.writer) continue;
+                    if (whole || (address <= m.dst_addr && end >= m.dst_addr + m.dst_bytes)) {
+                        if (!changed) { BeginMutate(); changed = true; }
+                        m.writer = 0;
+                        small_entries[i].writer = 0;
+                        --small_active;
+                    }
+                }
+            }
+            if (changed) {
+                RebuildBloom();
+                EndMutate();
+            }
+        }
+    } m_large_copies;
+    struct StreamOverlay {
+        uint64_t                         dst_addr      = 0;
+        uint64_t                         dst_bytes     = 0;
+        Buffer*                          stream_buf    = nullptr;
+        uint64_t                         stream_offset = 0;
+        uint64_t                         writer_tick   = 0;
+        uint64_t                         lru_seq       = 0;
+        ExactSmallProducer::MappingStamp mapping {};
+        bool                             dirty_backing = false;
+        bool                             clean_page    = false;
+        std::vector<uint32_t>            cpu_words;
+    };
+    struct StreamOverlayTable {
+        static constexpr size_t   MaxSlots       = 512;
+        static constexpr size_t   DirtyHashSize  = 256;  // power of 2
+        static constexpr size_t   ActiveHashSize = 1024; // power of 2
+        static constexpr uint32_t MaxWords       = 4352; // covers 4100w, 796w, 528w, 180w, 4w
+        static constexpr size_t   BloomWords     = 64;   // 4096-bit page bloom (<1% FP at 512 entries)
+        std::array<StreamOverlay, MaxSlots>  entries {};
+        std::array<uint16_t, MaxSlots>       active_slots {};
+        std::array<uint16_t, MaxSlots>       dirty_slots {};
+        std::array<uint16_t, DirtyHashSize>  dirty_hash {};  // slot+1 for exact dst_addr lookup
+        std::array<uint16_t, ActiveHashSize> active_hash {}; // slot+1 for exact dst_addr lookup
+        uint32_t                             active           = 0;
+        uint32_t                             dirty_count      = 0;
+        uint64_t                             dirty_min_dst    = UINT64_MAX;
+        uint64_t                             dirty_max_dst    = 0;
+        uint64_t                             lru_clock        = 0;
+        std::atomic<uint32_t>                active_atomic      {0};
+        std::atomic<uint32_t>                dirty_count_atomic {0};
+        std::atomic<uint64_t>                dirty_min_atomic   {UINT64_MAX};
+        std::atomic<uint64_t>                dirty_max_atomic   {0};
+        std::atomic<uint64_t>                min_dst            {UINT64_MAX};
+        std::atomic<uint64_t>                max_dst            {0};
+        std::array<std::atomic<uint64_t>, BloomWords> page_bloom {};
+        std::array<std::atomic<uint64_t>, BloomWords> dirty_page_bloom {};
+        static constexpr bool IsPinnedSrt(uint64_t addr, uint64_t bytes) noexcept {
+            return addr == 0x208880010ull || addr == 0x20ed7fcb0ull ||
+                   addr == 0x209058440ull || addr == ExactSmallProducer::HotBranchAddress ||
+                   bytes == 796u * 4u || bytes == 180u * 4u;
+        }
+        static constexpr size_t PageBloomWord(uint64_t page) noexcept {
+            return static_cast<size_t>((page ^ (page >> 12u)) & (BloomWords - 1u));
+        }
+        static constexpr uint64_t PageBloomBit(uint64_t page) noexcept {
+            return uint64_t {1u} << (((page >> 6u) ^ (page >> 18u)) & 63u);
+        }
+        static constexpr size_t HashDirty(uint64_t addr) noexcept {
+            return static_cast<size_t>(((addr >> 4u) ^ (addr >> 12u)) & (DirtyHashSize - 1u));
+        }
+        static constexpr size_t HashActive(uint64_t addr) noexcept {
+            return static_cast<size_t>(((addr >> 4u) ^ (addr >> 13u)) & (ActiveHashSize - 1u));
+        }
+        [[nodiscard]] bool HasActive() const noexcept {
+            return active_atomic.load(std::memory_order_acquire) != 0u;
+        }
+        [[nodiscard]] bool HasDirty() const noexcept {
+            return dirty_count_atomic.load(std::memory_order_acquire) != 0u;
+        }
+        [[nodiscard]] bool MayHit(uint64_t addr) const noexcept {
+            if (active_atomic.load(std::memory_order_acquire) == 0u) return false;
+            if (addr < min_dst.load(std::memory_order_relaxed) ||
+                addr >= max_dst.load(std::memory_order_relaxed)) return false;
+            const uint64_t p = addr >> 12u;
+            return (page_bloom[PageBloomWord(p)].load(std::memory_order_acquire) & PageBloomBit(p)) != 0u;
+        }
+        [[nodiscard]] bool MayOverlap(uint64_t addr, uint64_t bytes) const noexcept {
+            if (active_atomic.load(std::memory_order_acquire) == 0u) return false;
+            if (!bytes) return true;
+            const uint64_t end = bytes <= UINT64_MAX - addr ? addr + bytes : UINT64_MAX;
+            if (addr >= max_dst.load(std::memory_order_relaxed) ||
+                end <= min_dst.load(std::memory_order_relaxed)) return false;
+            const uint64_t p0 = addr >> 12u;
+            const uint64_t p1 = (end - 1u) >> 12u;
+            if (p1 - p0 <= 8u) {
+                for (uint64_t p = p0; p <= p1; ++p) {
+                    if ((page_bloom[PageBloomWord(p)].load(std::memory_order_acquire) & PageBloomBit(p)) != 0u) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            return true;
+        }
+        [[nodiscard]] bool MayOverlapDirty(uint64_t addr, uint64_t bytes) const noexcept {
+            if (dirty_count_atomic.load(std::memory_order_acquire) == 0u) return false;
+            if (!bytes) return true;
+            const uint64_t end = bytes <= UINT64_MAX - addr ? addr + bytes : UINT64_MAX;
+            if (addr >= dirty_max_atomic.load(std::memory_order_relaxed) ||
+                end <= dirty_min_atomic.load(std::memory_order_relaxed)) return false;
+            const uint64_t p0 = addr >> 12u;
+            const uint64_t p1 = (end - 1u) >> 12u;
+            if (p1 - p0 <= 8u) {
+                for (uint64_t p = p0; p <= p1; ++p) {
+                    if ((dirty_page_bloom[PageBloomWord(p)].load(std::memory_order_acquire) & PageBloomBit(p)) != 0u) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            return true;
+        }
+        void RebuildIndex() noexcept {
+            uint32_t act = 0, dirty = 0;
+            uint64_t lo = UINT64_MAX, hi = 0;
+            uint64_t dlo = UINT64_MAX, dhi = 0;
+            std::array<uint64_t, BloomWords> bloom {};
+            std::array<uint64_t, BloomWords> dbloom {};
+            dirty_hash.fill(0u);
+            active_hash.fill(0u);
+            for (uint32_t i = 0; i < static_cast<uint32_t>(entries.size()); ++i) {
+                const auto& e = entries[i];
+                if (!e.dst_bytes) continue;
+                active_slots[act++]                 = static_cast<uint16_t>(i);
+                active_hash[HashActive(e.dst_addr)] = static_cast<uint16_t>(i + 1u);
+                if (e.dst_addr < lo) lo = e.dst_addr;
+                const uint64_t end = e.dst_addr + e.dst_bytes;
+                if (end > hi) hi = end;
+                const uint64_t p0 = e.dst_addr >> 12u;
+                const uint64_t p1 = (end - 1u) >> 12u;
+                for (uint64_t p = p0; p <= p1; ++p) {
+                    const size_t   w = PageBloomWord(p);
+                    const uint64_t b = PageBloomBit(p);
+                    bloom[w] |= b;
+                    if (e.dirty_backing) dbloom[w] |= b;
+                }
+                if (e.dirty_backing) {
+                    dirty_slots[dirty++]              = static_cast<uint16_t>(i);
+                    dirty_hash[HashDirty(e.dst_addr)] = static_cast<uint16_t>(i + 1u);
+                    if (e.dst_addr < dlo) dlo = e.dst_addr;
+                    if (end > dhi) dhi = end;
+                }
+            }
+            active           = act;
+            dirty_count      = dirty;
+            dirty_min_dst    = dlo;
+            dirty_max_dst    = dhi;
+            for (size_t w = 0; w < BloomWords; ++w) {
+                page_bloom[w].store(bloom[w], std::memory_order_release);
+                dirty_page_bloom[w].store(dbloom[w], std::memory_order_release);
+            }
+            dirty_min_atomic.store(dlo, std::memory_order_relaxed);
+            dirty_max_atomic.store(dhi, std::memory_order_relaxed);
+            dirty_count_atomic.store(dirty, std::memory_order_release);
+            min_dst.store(lo, std::memory_order_relaxed);
+            max_dst.store(hi, std::memory_order_relaxed);
+            active_atomic.store(act, std::memory_order_release);
+        }
+    } m_stream_overlays;
+    bool                  m_flushing_overlays = false;
+    std::vector<uint32_t> m_overlay_src_scratch;
+    std::vector<uint32_t> m_overlay_out_scratch;
+    static void           PreSubmitFlushThunk(void* user);
+    void                  InvalidateCleanStreamOverlays(uint64_t vaddr, uint64_t size);
+    std::vector<vk::BufferCopy> m_sync_copies;
     bool m_exact_mirror_bda_open=false;
     ColorMetadataFillProof::Table m_color_metadata_fills;
     NativeProducerInputProof::Table m_native_input_proofs;
@@ -412,6 +769,7 @@ private:
 	// m_gpu_modified_mutex; distinct from the existing write generation.
 	inline static std::atomic<uint64_t>                s_dirty_gap_epoch {1};
 	std::atomic<uint64_t> m_dirty_gap_epoch {s_dirty_gap_epoch.fetch_add(1, std::memory_order_relaxed)};
+	std::atomic<uint64_t> m_dirty_subtract_epoch {1};
 	LocalDirtyProofEpoch m_local_dirty_epoch {m_dirty_gap_epoch.load(std::memory_order_relaxed)};
 	std::atomic<uint64_t>                             m_gpu_dirty_generation {0};
 	mutable ::Common::FastSharedMutex                   m_gpu_modified_mutex;

@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/liveKnobs.h"
 
+#include "common/fastTls.h"
 #include "common/logging/log.h"
 #include "common/perfWaits.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineStats.h"
@@ -26,7 +27,13 @@ constexpr int64_t     kPollInterval = 1'000'000'000;
 constexpr size_t      kMaxFileBytes = 4096;
 constexpr int         kMaxShakeSeconds = 60;
 
-bool Enabled() {
+} // namespace
+
+namespace Detail {
+std::atomic<int8_t> g_enabled_cache {-1};
+std::atomic<int8_t> g_workarounds_cache {-1};
+
+bool InitEnabledSlow() noexcept {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_LIVE_KNOBS");
 		const bool  on    = value != nullptr && std::strcmp(value, "1") == 0;
@@ -35,7 +42,28 @@ bool Enabled() {
 		}
 		return on;
 	}();
+	g_enabled_cache.store(enabled ? int8_t {1} : int8_t {0}, std::memory_order_relaxed);
 	return enabled;
+}
+
+bool InitTitleWorkaroundsSlow() noexcept {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_TITLE_WORKAROUNDS");
+		return value != nullptr && std::strcmp(value, "1") == 0;
+	}();
+	g_workarounds_cache.store(enabled ? int8_t {1} : int8_t {0}, std::memory_order_relaxed);
+	return enabled;
+}
+} // namespace Detail
+
+namespace {
+
+bool Enabled() {
+	return Detail::EnabledFast();
+}
+
+bool TitleWorkaroundsEnabled() {
+	return Detail::WorkaroundsFast();
 }
 
 int64_t NowNs() {
@@ -107,6 +135,11 @@ int64_t ModifiedNs() {
 }
 
 void Poll() {
+	struct PollTickTag {};
+	auto& calls = Common::FastTls::Slot<uint32_t, PollTickTag>::Get();
+	if ((calls++ & 1023u) != 0u && g_next_poll_ns.load(std::memory_order_relaxed) != 0) [[likely]] {
+		return;
+	}
 	const auto now  = NowNs();
 	auto       next = g_next_poll_ns.load(std::memory_order_relaxed);
 	if (now < next ||
@@ -254,25 +287,27 @@ const Snapshot& TitleWorkarounds() {
 	return snapshot;
 }
 
-bool SkipShader(uint64_t guest_hash) {
+namespace Detail {
+
+bool SkipShaderSlow(uint64_t guest_hash) {
 	return Matches(Current().skip, guest_hash) || Matches(TitleWorkarounds().skip, guest_hash);
 }
 
-bool SkipMeshDraw(uint64_t mesh_hash) {
+bool SkipMeshDrawSlow(uint64_t mesh_hash) {
 	return Matches(Current().mesh_skip_draw, mesh_hash) ||
 	       Matches(TitleWorkarounds().mesh_skip_draw, mesh_hash);
 }
 
-bool SkipMeshDispatch(uint64_t mesh_hash) {
+bool SkipMeshDispatchSlow(uint64_t mesh_hash) {
 	return Matches(Current().mesh_skip_cs, mesh_hash) ||
 	       Matches(TitleWorkarounds().mesh_skip_cs, mesh_hash);
 }
 
-bool DrawMarks() {
+bool DrawMarksSlow() {
 	return Current().draw_marks;
 }
 
-int64_t Int(std::string_view name, int64_t fallback) {
+int64_t IntSlow(std::string_view name, int64_t fallback) {
 	for (const auto& [key, number]: Current().ints) {
 		if (key == name) {
 			return number;
@@ -280,5 +315,7 @@ int64_t Int(std::string_view name, int64_t fallback) {
 	}
 	return fallback;
 }
+
+} // namespace Detail
 
 } // namespace Libs::Graphics::LiveKnobs

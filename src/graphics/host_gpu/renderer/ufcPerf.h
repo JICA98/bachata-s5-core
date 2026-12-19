@@ -1,6 +1,8 @@
 #ifndef KYTY_RENDERER_UFC_PERF_H_
 #define KYTY_RENDERER_UFC_PERF_H_
 
+#include "common/fastTls.h"
+
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -60,11 +62,14 @@ private:
 };
 
 enum class DownloadOrigin : uint8_t { Other, SrtScalar, SrtPublish, Count };
-inline thread_local DownloadOrigin download_origin = DownloadOrigin::Other;
+struct DownloadOriginTag {};
+inline DownloadOrigin& DownloadOriginSlot() noexcept {
+    return Common::FastTls::Slot<DownloadOrigin, DownloadOriginTag>::Get();
+}
 class ScopedDownloadOrigin {
 public:
-    explicit ScopedDownloadOrigin(DownloadOrigin origin) : previous(download_origin) { download_origin = origin; }
-    ~ScopedDownloadOrigin() { download_origin = previous; }
+    explicit ScopedDownloadOrigin(DownloadOrigin origin) : previous(DownloadOriginSlot()) { DownloadOriginSlot() = origin; }
+    ~ScopedDownloadOrigin() { DownloadOriginSlot() = previous; }
     ScopedDownloadOrigin(const ScopedDownloadOrigin&) = delete;
 private:
     DownloadOrigin previous;
@@ -137,7 +142,10 @@ bool DsCostsEnabled();
 bool AstroEnabled();
 bool UfcStageCostsEnabled();
 void NoteOcclusionDump(uint64_t address,uint64_t submit,uint64_t tick,uint64_t counter);
-inline thread_local bool sampling_stages = false;
+struct SamplingStagesTag {};
+inline bool& SamplingStagesSlot() noexcept {
+    return Common::FastTls::Slot<bool, SamplingStagesTag>::Get();
+}
 // Counts from the same sampled packets as DS_COST, not lifetime totals or
 // per-plan timings. TLS increments avoid an atomic or timer on each lookup.
 enum class FastPath : uint8_t {
@@ -150,10 +158,13 @@ enum class FastPath : uint8_t {
     InvariantGuardElided, IndirectFillElided, SrtCleanPageProof, CounterGateAdmitted, CounterGateRefused, SrtBatchComparisons, SrtBatchParts, SrtBatchGroups, SrtBatchRefused,
     MetadataUploadReused, Count
 };
-inline thread_local std::array<uint64_t, static_cast<size_t>(FastPath::Count)> sampled_fast_paths {};
+struct SampledFastPathsTag {};
+inline std::array<uint64_t, static_cast<size_t>(FastPath::Count)>& SampledFastPathsSlot() noexcept {
+    return Common::FastTls::Slot<std::array<uint64_t, static_cast<size_t>(FastPath::Count)>, SampledFastPathsTag>::Get();
+}
 inline void NoteFastPath(FastPath path, uint64_t count = 1) {
 #if defined(__ANDROID__)
-    if (sampling_stages) sampled_fast_paths[static_cast<size_t>(path)] += count;
+    if (__builtin_expect(SamplingStagesSlot(), 0)) SampledFastPathsSlot()[static_cast<size_t>(path)] += count;
 #else
     (void)path;
     (void)count;
@@ -163,8 +174,8 @@ Stage SwitchStage(Stage next);
 class StageScope {
 public:
     #if defined(__ANDROID__)
-    explicit StageScope(Stage next) : active(sampling_stages) { if (active) previous = SwitchStage(next); }
-    ~StageScope() { if (active) SwitchStage(previous); }
+    explicit StageScope(Stage next) : active(SamplingStagesSlot()) { if (__builtin_expect(active, 0)) previous = SwitchStage(next); }
+    ~StageScope() { if (__builtin_expect(active, 0)) SwitchStage(previous); }
     #else
     explicit StageScope(Stage) {}
 #endif

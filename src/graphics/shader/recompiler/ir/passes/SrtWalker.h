@@ -100,6 +100,9 @@ struct SrtRuntime {
 	// Pure mixed-native trial; no placeholders in normal materialization.
 	bool (*can_native_word)(uint64_t) = nullptr;
 	std::vector<NativeSrtWord>* native_words = nullptr;
+	// Front->Back deferred GPU-written SRT leaf staging (non-stalling, resolved on Back).
+	bool (*can_deferred_native_word)(uint64_t) = nullptr;
+	std::vector<NativeSrtWord>* deferred_native_words = nullptr;
     // Direct native source binding, not a clean-only speculative walk.
     bool (*get_producer_sampler_mirror)(uint64_t,ProducerSamplerDomain::Samplers&) = nullptr;
     std::vector<ProducerSamplerUse>* producer_sampler_uses = nullptr;
@@ -208,9 +211,11 @@ public:
 	// Scalar proof/read capabilities remain usable through this observer, with
 	// their original userdata. Record only the semantic fields after a successful
 	// proof; padding copied by a broad interval is not a specialization dependency.
-	static bool CanBatchOrdinaryReads(const SrtRuntime& runtime);
-	static bool CapturesOrdinaryReads(const SrtRuntime& runtime);
-	static void ObserveOrdinaryRead(const SrtRuntime& runtime, uint64_t address, size_t bytes);
+	static bool   CanBatchOrdinaryReads(const SrtRuntime& runtime);
+	static bool   CapturesOrdinaryReads(const SrtRuntime& runtime);
+	static void   ObserveOrdinaryRead(const SrtRuntime& runtime, uint64_t address, size_t bytes);
+	static size_t SaveOrdinaryCapture(const SrtRuntime& runtime);
+	static void   RestoreOrdinaryCapture(const SrtRuntime& runtime, size_t saved);
 
 private:
 	static bool ReadStrict(void* userdata, uint64_t address, std::span<uint32_t> values);

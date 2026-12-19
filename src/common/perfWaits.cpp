@@ -1,5 +1,6 @@
 #include "common/recordShadowStats.h"
 #include "common/perfWaits.h"
+#include "common/fastTls.h"
 
 #include <algorithm>
 #include <array>
@@ -39,11 +40,17 @@ int64_t MonotonicNs() {
 namespace {
 
 std::atomic<ReportSection> g_report_section {nullptr};
-thread_local Wait     t_wait_site  = Wait::SemOther;
-thread_local bool     t_gpu_thread = false;
-thread_local uint32_t t_pm4_opcode = 0;
-thread_local uint64_t t_trace_shader = 0;
-thread_local const char* t_trace_site = nullptr;
+struct PerfWaitTlsState {
+	Wait        wait_site    = Wait::SemOther;
+	bool        gpu_thread   = false;
+	uint32_t    pm4_opcode   = 0;
+	uint64_t    trace_shader = 0;
+	const char* trace_site   = nullptr;
+};
+struct PerfWaitTlsTag {};
+inline PerfWaitTlsState& WaitTls() noexcept {
+	return Common::FastTls::Slot<PerfWaitTlsState, PerfWaitTlsTag>::Get();
+}
 
 // Readbacks of the current period, by (site, reader, 4 KiB page).
 struct ReadbackStats {
@@ -113,12 +120,12 @@ void Detail::LogLongWait(Wait kind, int64_t start_ns, uint64_t ns) {
 	EmitLine(line);
 }
 
-ScopedWaitSite::ScopedWaitSite(Wait site): previous_(t_wait_site) {
-	t_wait_site = site;
+ScopedWaitSite::ScopedWaitSite(Wait site): previous_(WaitTls().wait_site) {
+	WaitTls().wait_site = site;
 }
 
 ScopedWaitSite::~ScopedWaitSite() {
-	t_wait_site = previous_;
+	WaitTls().wait_site = previous_;
 }
 
 void EmitLine(const std::string& line) {
@@ -138,41 +145,42 @@ void EmitLine(const std::string& line) {
 }
 
 void SetGpuThread() {
-	t_gpu_thread = true;
+	WaitTls().gpu_thread = true;
 }
 
 bool IsGpuThread() {
-	return t_gpu_thread;
+	return WaitTls().gpu_thread;
 }
 
 Wait CurrentWaitSite() {
-	return t_wait_site;
+	return WaitTls().wait_site;
 }
 
 void SetPm4Opcode(uint32_t opcode) {
-	t_pm4_opcode = opcode;
+	WaitTls().pm4_opcode = opcode;
 }
 
 uint32_t CurrentPm4Opcode() {
-	return t_pm4_opcode;
+	return WaitTls().pm4_opcode;
 }
 
 void SetTraceShader(uint64_t hash) {
-	t_trace_shader = hash;
+	WaitTls().trace_shader = hash;
 }
 
 uint64_t CurrentTraceShader() {
-	return t_trace_shader;
+	return WaitTls().trace_shader;
 }
 
 const char* ExchangeTraceSite(const char* site) {
-	const char* previous = t_trace_site;
-	t_trace_site         = site;
+	auto&       slot     = WaitTls().trace_site;
+	const char* previous = slot;
+	slot                 = site;
 	return previous;
 }
 
 const char* CurrentTraceSite() {
-	return t_trace_site;
+	return WaitTls().trace_site;
 }
 
 void RecordReadback(Wait site, uint32_t reader, uint64_t address, uint64_t bytes, uint64_t wait_ns,
@@ -218,9 +226,10 @@ void TraceHostStack(const char* tag, uint64_t address, uint64_t pc, uint64_t lr,
 	std::snprintf(part, sizeof(part), " addr=0x%010" PRIx64 " pm4=0x%03x", address,
 	              CurrentPm4Opcode());
 	line += part;
-	if (t_trace_shader != 0) {
-		std::snprintf(part, sizeof(part), " ctx=0x%016" PRIx64 " site=%s", t_trace_shader,
-		              t_trace_site != nullptr ? t_trace_site : "-");
+	const auto& wtls = WaitTls();
+	if (wtls.trace_shader != 0) {
+		std::snprintf(part, sizeof(part), " ctx=0x%016" PRIx64 " site=%s", wtls.trace_shader,
+		              wtls.trace_site != nullptr ? wtls.trace_site : "-");
 		line += part;
 	}
 	const auto append = [&](uint64_t frame) {

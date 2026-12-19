@@ -824,9 +824,14 @@ ShaderParams PrepareProgram(const HW::ComputeShaderInfo& regs, const HW::ShaderR
 		// One 8x8 wave per tile (shader/halfRateTiles.h); the indirect group count is unchanged.
 		info.threads_num[0] = HalfRateTiles::kGroupSize;
 		info.threads_num[1] = HalfRateTiles::kGroupSize;
-		info.lds_size_dwords += HalfRateTiles::kLdsDwords;
-		if (info.half_rate_tiles == HalfRateTiles::kVariantAdaptive) {
-			info.lds_size_dwords += HalfRateTiles::kAdaptiveLdsDwords; // re-trace list, after the samples
+		const bool ds_retrace_pass = HalfRateTiles::IsDsLighting(hash) &&
+		                             info.half_rate_tiles == HalfRateTiles::kVariantAdaptive &&
+		                             info.rt_fill_live == HalfRateTiles::kFillRetracePass;
+		if (!ds_retrace_pass) {
+			info.lds_size_dwords += HalfRateTiles::kLdsDwords;
+			if (info.half_rate_tiles == HalfRateTiles::kVariantAdaptive) {
+				info.lds_size_dwords += HalfRateTiles::kAdaptiveLdsDwords; // re-trace list, after the samples
+			}
 		}
 	} else {
 		info.rt_fill_live = 0;

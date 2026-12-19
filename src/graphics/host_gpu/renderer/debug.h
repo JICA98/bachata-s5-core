@@ -1,6 +1,7 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DEBUG_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DEBUG_H_
 
+#include "common/emulatorConfig.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <cstdint>
@@ -27,14 +28,21 @@ struct ScissorRect {
 
 uint32_t                 render_target_mask_slot(uint32_t mask, uint32_t slot);
 uint32_t                 render_target_first_bound_slot(const CommandBuffer& buffer);
-bool                     graphics_debug_dump_enabled();
+inline bool              graphics_debug_dump_enabled() noexcept {
+	return Config::g_graphics_debug_dump_active.load(std::memory_order_relaxed);
+}
 void                     uc_print(const char* func, const HW::UserConfig& uc);
 void                     uc_check(const HW::UserConfig& uc);
 std::string              rt_print(const char* func, const HW::RenderTarget& rt);
 bool                     RenderIsColorTileModeLinear(Prospero::TileMode tile_mode);
 void                     hw_print(const CommandBuffer& buffer);
 void                     hw_check(const CommandBuffer& buffer);
-void                     LogDrawPhase(const char* draw_name, const char* phase);
+void                     LogDrawPhaseSlow(const char* draw_name, const char* phase);
+inline void              LogDrawPhase(const char* draw_name, const char* phase) {
+	if (graphics_debug_dump_enabled()) [[unlikely]] {
+		LogDrawPhaseSlow(draw_name, phase);
+	}
+}
 ScissorRect calc_final_scissor(const HW::ScreenViewport& vp, const HW::ScanModeControl& smc,
                                vk::Extent2D extent, uint32_t viewport_index);
 

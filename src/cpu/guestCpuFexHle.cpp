@@ -120,33 +120,37 @@ std::array<uint8_t, kStubSize> EncodeStub(uint32_t id) {
 // Records the id of the trap being serviced, restoring the previous one on exit (thunks may re-enter).
 class ScopedHleId {
 public:
-	explicit ScopedHleId(uint32_t id) : previous_(Cpu::GuestCpu::Fex::g_hle_id) {
-		Cpu::GuestCpu::Fex::g_hle_id = id;
+	explicit ScopedHleId(uint32_t id)
+	    : slot_(Cpu::GuestCpu::Fex::HleIdEncodedSlot()), previous_(slot_) {
+		slot_ = (id == kNoHleId) ? 0u : (id + 1u);
 	}
 	~ScopedHleId() {
-		Cpu::GuestCpu::Fex::g_hle_id = previous_;
+		slot_ = previous_;
 	}
 	ScopedHleId(const ScopedHleId&)            = delete;
 	ScopedHleId& operator=(const ScopedHleId&) = delete;
 
 private:
-	uint32_t previous_;
+	uint32_t& slot_;
+	uint32_t  previous_;
 };
 
 // Saves the trapped frame as the innermost one for CallGuest, restoring the previous on exit.
 class ScopedHleFrame {
 public:
-	explicit ScopedHleFrame(FEXCore::Core::CpuStateFrame* frame) : previous_(Cpu::GuestCpu::Fex::g_hle_frame) {
-		Cpu::GuestCpu::Fex::g_hle_frame = frame;
+	explicit ScopedHleFrame(FEXCore::Core::CpuStateFrame* frame)
+	    : slot_(Cpu::GuestCpu::Fex::HleFrameSlot()), previous_(slot_) {
+		slot_ = frame;
 	}
 	~ScopedHleFrame() {
-		Cpu::GuestCpu::Fex::g_hle_frame = previous_;
+		slot_ = previous_;
 	}
 	ScopedHleFrame(const ScopedHleFrame&)            = delete;
 	ScopedHleFrame& operator=(const ScopedHleFrame&) = delete;
 
 private:
-	FEXCore::Core::CpuStateFrame* previous_;
+	FEXCore::Core::CpuStateFrame*& slot_;
+	FEXCore::Core::CpuStateFrame*  previous_;
 };
 
 // Low 128 bits of XMM reg. The register file stride depends on whether FEX keeps 256-bit slots.
@@ -299,7 +303,7 @@ uint32_t AllocateHleId() {
 }
 
 bool CaptureTrappedGuestRegisters(GuestRegisters* out) {
-	const auto* frame = Fex::g_hle_frame;
+	const auto* frame = Fex::HleFrameSlot();
 	if (frame == nullptr || out == nullptr) {
 		return false;
 	}
@@ -314,7 +318,7 @@ bool CaptureTrappedGuestRegisters(GuestRegisters* out) {
 }
 
 bool RedirectTrappedGuest(const GuestRegisters& regs) {
-	auto* frame = Fex::g_hle_frame;
+	auto* frame = Fex::HleFrameSlot();
 	if (frame == nullptr) {
 		return false;
 	}
@@ -335,7 +339,7 @@ void RegisterSafePointHook(SafePointHook hook) {
 }
 
 uint32_t CurrentHleId() {
-	return Fex::g_hle_id;
+	return Fex::GetHleId();
 }
 
 void RegisterHle(uint32_t id, HleThunk thunk) {

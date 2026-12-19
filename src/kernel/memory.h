@@ -145,6 +145,13 @@ bool                   TryReadShaderResourceBacking(
 // Like TryReadBufferBacking, but fails instead of reading back GPU-written bytes (no GPU wait).
 bool                   TryReadCleanBufferBacking(uint64_t vaddr, void* data, uint64_t size);
 bool                   TryReadCleanShaderResourceBacking(uint64_t vaddr, void* data, uint64_t size);
+// Like TryReadCleanShaderResourceBacking, but never drains Front->Back or stalls the GPU:
+// returns false immediately on pending Back writes, GPU-dirty buffers (without overlay/mirror),
+// pending backing publications, or overlapping cached images. Safe for read_branch_memory.
+bool                   TryReadCleanShaderResourceBackingNoDrain(uint64_t vaddr, void* data, uint64_t size);
+// Non-draining Front-side check: true when a 4-byte SRT leaf is pending/GPU-dirty (and not
+// overlay/mirror-readable or image-overlapped), so it can be staged for Back GPU-to-GPU copy.
+bool                   CanDeferNativeShaderWord(uint64_t address);
 // Exact validation of ordinary scalar reads. No waits, writes or publication.
 bool                   TryReadCompletedShaderResourceBacking(uint64_t vaddr, void* data, uint64_t size);
 // Non-waiting contiguous 0x16 ordinary read of an exact closed producer.

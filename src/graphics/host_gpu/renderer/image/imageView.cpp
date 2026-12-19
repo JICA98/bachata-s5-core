@@ -357,9 +357,13 @@ vk::ImageView Image::FindView(const ImageViewInfo& view_info) {
 		normalized.base_layer  = std::min(normalized.base_layer, layers - (cube ? 6 : 1));
 		normalized.layer_count = std::min(normalized.layer_count, layers - normalized.base_layer);
 	}
-	for (const auto& cached: views) {
-		if (cached.info == normalized) {
-			return cached.view;
+	for (size_t i = 0; i < views.size(); ++i) {
+		if (views[i].info == normalized) {
+			const auto view = views[i].view;
+			if (i != 0) {
+				std::swap(views[0], views[i]);
+			}
+			return view;
 		}
 	}
 

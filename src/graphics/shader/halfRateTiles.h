@@ -41,7 +41,91 @@
 
 namespace Libs::Graphics::HalfRateTiles {
 
-inline constexpr uint64_t kShaderHash = 0x6856320a9c6f89fdull;
+inline constexpr uint64_t kShaderHash      = 0x6856320a9c6f89fdull;
+inline constexpr uint64_t kDsSunShadowHash = 0xba9b4c16e6c5919aull;
+
+// Guest pcs of Demon's Souls SunShadowResolve (0xba9b4c16e6c5919a, 8x8 -> 16x16 1/4-rate Wave64).
+inline constexpr uint32_t kDsSunPcCoordX     = 0x0004; // V_LSHL_ADD_U32 v16, s2, 3, v0
+inline constexpr uint32_t kDsSunPcCoordY     = 0x000c; // V_LSHL_ADD_U32 v17, s3, 3, v1
+inline constexpr uint32_t kDsSunPcDepthDesc  = 0x0020; // S_LOAD_DWORDX8 s4, s20 + 0x980
+inline constexpr uint32_t kDsSunPcDepthLoad  = 0x0034; // IMAGE_LOAD v2, v[16:17], s[4:11] dmask:0x1
+inline constexpr uint32_t kDsSunPcColorDesc  = 0x04e8; // S_LOAD_DWORDX8 s0, s22 + 0x30
+inline constexpr uint32_t kDsSunPcColorStore = 0x04f4; // IMAGE_STORE v[0:1], v[16:17], s[0:7] dmask:0x3
+inline constexpr uint32_t kDsSunPcEnd        = 0x04fc; // S_ENDPGM
+
+// Demon's Souls 5 retail tiled deferred lighting shaders (8x8 Wave64, zero LDS, additive into HDR
+// color buffer). Pass 1 packs 4 independent 8x8 guest tiles into 1 host 8x8 Wave64 (16 lanes/tile,
+// 1 AMD DPP row/tile with DPP-safe 2x2 quad/row_ror:8 swizzle, ceil(N/4) waves); non-edge tiles
+// bilaterally fill their 3 odd pixels and store all 4 pixels, while edge tiles leave the target
+// untouched and append guest_wg to RetraceBuffer so Pass 2 runs the native 8x8 shader bit-exact.
+struct DsLightingDesc {
+	uint64_t hash;
+	bool     family_b; // true: separate luma store + v_readfirstlane on tile_id
+	uint32_t pc_srt8_load;
+	uint32_t pc_wg_hook;
+	uint32_t pc_tile_load;
+	uint32_t pc_coord_x;
+	uint32_t pc_coord_y;
+	uint32_t coord_x_reg;
+	uint32_t coord_y_reg;
+	uint32_t pc_srt0_load;
+	uint32_t pc_mat_desc;
+	uint32_t pc_mat_load;
+	uint32_t mat_reg;
+	uint32_t pc_depth_desc;
+	uint32_t pc_depth_load;
+	uint32_t depth_reg;
+	uint32_t pc_gbuf_desc;
+	uint32_t pc_gbuf1_load;
+	uint32_t gbuf1_reg;
+	uint32_t gbuf1_layer_reg;
+	uint32_t pc_gbuf0_load;
+	uint32_t gbuf0_reg;
+	uint32_t gbuf0_layer_reg;
+	uint32_t pc_color_desc;
+	uint32_t pc_color_load;
+	uint32_t pc_color_store;
+	uint32_t pc_luma_desc;
+	uint32_t pc_luma_store;
+	uint32_t luma_reg;
+	uint32_t pc_end;
+};
+
+inline constexpr std::array<DsLightingDesc, 5> kDsLightingDescs {{
+    // Family A: single additive HDR color store, vector tile division
+    {0xf0c482b0b355e9deull, false, 0x000c, 0x0004, 0x0080, 0x00d4, 0x00e8, 4, 5, 0x0104,
+     0x0110, 0x011c, 0, 0x0144, 0x0154, 14, 0x0138, 0x0160, 10, 1, 0x016c, 8, 6,
+     0x1c64, 0x1c70, 0x1c88, 0, 0, 0, 0x1c90},
+    {0xd64d1d7f36aacbb9ull, false, 0x0008, 0x0010, 0x0080, 0x00d4, 0x00e8, 4, 5, 0x0100,
+     0x010c, 0x0118, 8, 0x013c, 0x014c, 9, 0x0134, 0x0170, 10, 0, 0x0188, 16, 1,
+     0x1e30, 0x1e3c, 0x1e54, 0, 0, 0, 0x1e5c},
+    {0x18f8bafee27872fdull, false, 0x0008, 0x0010, 0x0080, 0x00d4, 0x00e8, 4, 5, 0x0100,
+     0x010c, 0x0118, 0, 0x013c, 0x014c, 9, 0x0134, 0x0164, 10, 1, 0x0170, 12, 3,
+     0x2168, 0x2174, 0x218c, 0, 0, 0, 0x2194},
+    // Family B: additive HDR color store + R16F luma store
+    {0xe3daeb1e7426761bull, true, 0x0008, 0x0064, 0x0068, 0x00b8, 0x00d0, 6, 7, 0x00ec,
+     0x00f8, 0x0104, 0, 0x0130, 0x013c, 11, 0x0120, 0x0178, 3, 1, 0x0184, 10, 2,
+     0x1120, 0x112c, 0x1174, 0x1144, 0x1180, 15, 0x1188},
+    {0xe3d2d788cc44c25aull, true, 0x0008, 0x0064, 0x0068, 0x00b8, 0x00d0, 9, 10, 0x00e8,
+     0x00f4, 0x0100, 7, 0x0128, 0x0138, 8, 0x011c, 0x0144, 3, 0, 0x0150, 1, 1,
+     0x12c4, 0x12d4, 0x1354, 0x12ec, 0x1360, 21, 0x1368},
+}};
+
+inline constexpr const DsLightingDesc* FindDsLighting(uint64_t hash) {
+	for (const auto& d: kDsLightingDescs) {
+		if (d.hash == hash) return &d;
+	}
+	return nullptr;
+}
+
+inline constexpr bool IsDsLighting(uint64_t hash) { return FindDsLighting(hash) != nullptr; }
+
+inline constexpr uint32_t kRegDsGuestWg = 237;
+inline constexpr uint32_t kRegDsInRange = 238;
+inline constexpr uint32_t kRegDsTileId  = 239;
+inline constexpr uint32_t kRegDsOldR    = 247;
+inline constexpr uint32_t kRegDsOldG    = 248;
+inline constexpr uint32_t kRegDsOldB    = 249;
 
 inline constexpr uint32_t kGuestGroupSize = 16; // guest threads per axis
 inline constexpr uint32_t kGroupSize      = 8;  // patched threads per axis
@@ -142,7 +226,8 @@ inline constexpr uint32_t kRetraceChunks      = 3u * 64u / kRetraceChunkPixels; 
 inline constexpr uint32_t kRetraceEntries    = kRetraceChunks * kRetraceGroups;
 inline constexpr uint32_t kRetraceListDwords = 4u + kAdaptiveListMax;
 inline constexpr uint32_t kRetraceListsWord  = 4u + kRetraceEntries;
-inline constexpr uint64_t kRetraceBytes      = (uint64_t {kRetraceListsWord} + uint64_t {kRetraceGroups} * kRetraceListDwords) * 4u;
+inline constexpr uint32_t kDsPackArgsWord    = kRetraceListsWord + kRetraceGroups * kRetraceListDwords;
+inline constexpr uint64_t kRetraceBytes      = (uint64_t {kDsPackArgsWord} + 4u) * 4u;
 inline constexpr uint32_t kPcGroupId         = 0x018; // S_LSHL_B32 vcc_lo, s16, 2 (s16 = guest workgroup id)
 
 inline bool LoopDiagnostic() {
@@ -256,6 +341,14 @@ inline uint8_t EnvMode() {
 	return ResolveMode(std::getenv("KYTY_RT_HALF"), DeviceTurnipStorage().load(std::memory_order_acquire));
 }
 
+inline bool DsHalfRateEnabled() {
+	const char* value = std::getenv("KYTY_DS_HALF_RATE");
+	if (value != nullptr && value[0] != '\0') {
+		return std::strcmp(value, "0") != 0;
+	}
+	return DeviceTurnipStorage().load(std::memory_order_acquire);
+}
+
 inline bool CheckEnabled() {
 	static const bool enabled = EnvFlag("KYTY_RT_HALF_CHECK");
 	return enabled;
@@ -283,6 +376,14 @@ inline bool AppliesAdaptive(uint8_t live) {
 
 // The variant a program of this hash compiles as: half, capture-only (check log on), or none.
 inline uint8_t Variant(uint64_t hash, uint8_t live, uint32_t threads_x, uint32_t threads_y, bool check) {
+	if (hash == kDsSunShadowHash && threads_x == kGroupSize && threads_y == kGroupSize) {
+		if (live == 1u) return 0u;
+		return DsHalfRateEnabled() ? kVariantHalf : uint8_t {0};
+	}
+	if (IsDsLighting(hash) && threads_x == kGroupSize && threads_y == kGroupSize) {
+		if (live == 1u || RetraceAddress() == 0u) return 0u;
+		return DsHalfRateEnabled() ? kVariantAdaptive : uint8_t {0};
+	}
 	if (hash != kShaderHash || threads_x != kGuestGroupSize || threads_y != kGuestGroupSize) {
 		return 0;
 	}

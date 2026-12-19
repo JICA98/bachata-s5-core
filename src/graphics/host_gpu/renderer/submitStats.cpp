@@ -123,12 +123,33 @@ uint32_t IdleMinWork() {
 }
 
 uint32_t CoalesceMax() {
-	const auto v = LiveKnobs::Int("coalesce_max", 8);
-	return v < 0 ? 8u : static_cast<uint32_t>(std::min<int64_t>(v, 1024));
+	static const uint32_t fallback = [] {
+		if (const char* value = std::getenv("KYTY_DS_COALESCE_MAX")) {
+			const auto* end = value + std::strlen(value);
+			uint32_t parsed = 0;
+			const auto result = std::from_chars(value, end, parsed);
+			if (result.ec == std::errc{} && result.ptr == end && parsed >= 1u && parsed <= 1024u)
+				return parsed;
+		}
+		return 8u;
+	}();
+	const auto v = LiveKnobs::Int("coalesce_max", fallback);
+	return v < 0 ? fallback : static_cast<uint32_t>(std::min<int64_t>(v, 1024));
 }
 
 int64_t InterruptFlushNs(int64_t fallback) {
-	const auto v = LiveKnobs::Int("irq_flush_ms", -1);
+	static const int64_t env_ms = [] {
+		if (const char* value = std::getenv("KYTY_DS_IRQ_FLUSH_MS")) {
+			const auto* end = value + std::strlen(value);
+			int64_t parsed = -1;
+			const auto result = std::from_chars(value, end, parsed);
+			if (result.ec == std::errc{} && result.ptr == end && parsed >= 0 && parsed <= 500) {
+				return parsed;
+			}
+		}
+		return int64_t {-1};
+	}();
+	const auto v = LiveKnobs::Int("irq_flush_ms", env_ms);
 	return v < 0 ? fallback : v * 1'000'000;
 }
 

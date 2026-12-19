@@ -34,6 +34,9 @@ bool IsSelect(ValueOpcode op) {
 // Operations whose result for one lane depends on other lanes' registers or on lanes the
 // region would no longer run (explicit lane reads, DPP/swizzles, implicit derivatives).
 bool CrossesLanes(const IR::Program& program, const Inst& inst) {
+	if (IsSubgroupReductionOpcode(inst.GetOpcode())) {
+		return true;
+	}
 	switch (inst.GetOpcode()) {
 		case ValueOpcode::ReadLane:
 		case ValueOpcode::WriteLane:
@@ -43,7 +46,6 @@ bool CrossesLanes(const IR::Program& program, const Inst& inst) {
 		case ValueOpcode::DppMoveU32:
 		case ValueOpcode::DppUpdateU32:
 		case ValueOpcode::SwizzleU32:
-		case ValueOpcode::SubgroupUMinU32:
 		case ValueOpcode::Barrier: return true;
 		case ValueOpcode::ImageSampleRaw: {
 			if (program.stage != ShaderType::Pixel) return false;

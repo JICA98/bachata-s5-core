@@ -2285,7 +2285,10 @@ KYTY_CP_OP_PARSER(CpOpReleaseMem) {
 	// Cache actions only order GPU work, which the renderer's resource barriers already order.
 	if (data_sel == 0 || interrupt_selector == 4 ||
 	    (release_dst == ReleaseMemDstMemory && dst_gpu_addr == nullptr)) {
-		trigger_interrupt();
+		if (!cp.TryQueueReleaseMem(0, 0, 0, 0, 0, 0, nullptr, 0, interrupt_selector,
+		                           interrupt_context_id, false, false, true)) {
+			trigger_interrupt();
+		}
 
 		return 7;
 	}
@@ -2297,12 +2300,19 @@ KYTY_CP_OP_PARSER(CpOpReleaseMem) {
 		eop_event_type    = 0x2f;
 		event_index       = 6;
 		auto event_source = 2u;
+		const bool flush_after = (interrupt_selector == 0x01 || interrupt_selector == 0x02);
 
-		cp.WriteAtEndOfPipe32(cache_policy, event_write_dest, eop_event_type, cache_action,
-		                      event_index, event_source, dst_gpu_addr, static_cast<uint32_t>(value),
-		                      interrupt_selector, interrupt_context_id);
-		if (interrupt_selector == 0x01 || interrupt_selector == 0x02) {
-			cp.FlushForInterrupt();
+		if (!cp.TryQueueReleaseMem(cache_policy, event_write_dest, eop_event_type, cache_action,
+		                           event_index, event_source, dst_gpu_addr, value,
+		                           interrupt_selector, interrupt_context_id, false, flush_after,
+		                           false)) {
+			cp.WriteAtEndOfPipe32(cache_policy, event_write_dest, eop_event_type, cache_action,
+			                      event_index, event_source, dst_gpu_addr,
+			                      static_cast<uint32_t>(value), interrupt_selector,
+			                      interrupt_context_id);
+			if (flush_after) {
+				cp.FlushForInterrupt();
+			}
 		}
 
 		return 7;
@@ -2343,8 +2353,13 @@ KYTY_CP_OP_PARSER(CpOpReleaseMem) {
 		data_sel = 4;
 	}
 
-	cp.WriteAtEndOfPipe64(cache_policy, event_write_dest, eop_event_type, cache_action, event_index,
-	                      data_sel, dst_gpu_addr, value, interrupt_selector, interrupt_context_id);
+	if (!cp.TryQueueReleaseMem(cache_policy, event_write_dest, eop_event_type, cache_action,
+	                           event_index, data_sel, dst_gpu_addr, value, interrupt_selector,
+	                           interrupt_context_id, true, false, false)) {
+		cp.WriteAtEndOfPipe64(cache_policy, event_write_dest, eop_event_type, cache_action,
+		                      event_index, data_sel, dst_gpu_addr, value, interrupt_selector,
+		                      interrupt_context_id);
+	}
 
 	return 7;
 }

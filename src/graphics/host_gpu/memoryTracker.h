@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_MEMORYTRACKER_H_
 
 #include "common/assert.h"
+#include "common/fastTls.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/regionManager.h"
@@ -39,6 +40,9 @@ public:
 	// Queue after changing ownership; a concurrent drain must not consume an event
 	// before the dirty pages it describes become visible.
 	void                   QueueBdaSync(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool     HasBdaSyncPending() const noexcept {
+		return m_has_bda_sync.load(std::memory_order_acquire);
+	}
 	[[nodiscard]] RangeSet TakeBdaSync();
 	// Removes protection from a range and flushes GPU-owned data when required.
 	template <typename Flush>
@@ -107,7 +111,19 @@ public:
 		static_assert(std::is_nothrow_invocable_v<RangeFunc&, uint64_t, uint64_t>);
 		static_assert(std::is_nothrow_invocable_v<UploadFunc&>);
 		CheckNotInUploadCallback();
-		const auto* previous_upload_owner = std::exchange(s_upload_owner, this);
+		struct UploadCallbackGuard {
+			MemoryTracker*       self;
+			const MemoryTracker*& slot;
+			const MemoryTracker* prev;
+			UploadCallbackGuard(MemoryTracker* s) noexcept
+			    : self(s), slot(UploadOwnerSlot()), prev(std::exchange(slot, s)) {
+				self->m_active_upload_callbacks.fetch_add(1u, std::memory_order_relaxed);
+			}
+			~UploadCallbackGuard() noexcept {
+				slot = prev;
+				self->m_active_upload_callbacks.fetch_sub(1u, std::memory_order_relaxed);
+			}
+		} upload_guard(this);
 		Iterate<true>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 			manager->lock.lock();
 			manager->ForEachModifiedRange<DirtySource::Cpu, true>(manager->GetCpuAddr() + offset,
@@ -125,16 +141,92 @@ public:
 				               manager->lock.unlock();
 			               });
 		}
-		s_upload_owner = previous_upload_owner;
+	}
+
+	// Marks a non-CPU-modified range as GPU-modified (mprotect read-only) without requiring
+	// a Vulkan upload pass. Returns false if any overlapping page is currently CPU-modified.
+	[[nodiscard]] bool MarkCleanRangeGpuModified(uint64_t vaddr, uint64_t size) {
+		bool clean = true;
+		Iterate<true>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+			std::scoped_lock lock(manager->lock);
+			if (manager->template IsModified<DirtySource::Cpu>(offset, bytes)) {
+				clean = false;
+			}
+		});
+		if (!clean) {
+			return false;
+		}
+		bool ok = true;
+		Iterate<false>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+			std::scoped_lock lock(manager->lock);
+			if (manager->template IsModified<DirtySource::Cpu>(offset, bytes)) {
+				ok = false;
+				return;
+			}
+			manager->template ChangeState<DirtySource::Gpu, true>(manager->GetCpuAddr() + offset,
+			                                                      bytes);
+		});
+		return ok;
+	}
+
+	// Runs write_fn() while holding the RegionManager lock(s) on [vaddr, vaddr + size) ONLY IF
+	// every overlapping page is clean (neither CPU-modified nor GPU-modified). Keeps the page
+	// clean (PROT_READ) so guest CPU reads see the new bytes without faulting and guest CPU writes
+	// take the normal clean write-fault / OpenWriteWindow path instead of SendCommandSync.
+	template <typename WriteFn>
+	[[nodiscard]] bool WriteBackingIfClean(uint64_t vaddr, uint64_t size, WriteFn&& write_fn) {
+		if (size == 0 || size > TRACKER_REGION_SIZE) {
+			return false;
+		}
+		CheckNotInUploadCallback();
+		const uint64_t idx0 = vaddr / TRACKER_REGION_SIZE;
+		const uint64_t idx1 = (vaddr + size - 1u) / TRACKER_REGION_SIZE;
+		if (idx0 == idx1) {
+			auto* manager = m_regions[idx0].load(std::memory_order_acquire);
+			if (manager == nullptr) {
+				manager = GetOrCreateRegion(idx0);
+			}
+			const uint64_t offset = vaddr % TRACKER_REGION_SIZE;
+			std::scoped_lock lock(manager->lock);
+			if (manager->template IsModified<DirtySource::Cpu>(offset, size) ||
+			    manager->template IsModified<DirtySource::Gpu>(offset, size)) {
+				return false;
+			}
+			return write_fn();
+		}
+		if (idx1 != idx0 + 1u) {
+			return false;
+		}
+		auto* m0 = m_regions[idx0].load(std::memory_order_acquire);
+		if (m0 == nullptr) m0 = GetOrCreateRegion(idx0);
+		auto* m1 = m_regions[idx1].load(std::memory_order_acquire);
+		if (m1 == nullptr) m1 = GetOrCreateRegion(idx1);
+		const uint64_t off0   = vaddr % TRACKER_REGION_SIZE;
+		const uint64_t bytes0 = TRACKER_REGION_SIZE - off0;
+		const uint64_t bytes1 = size - bytes0;
+		std::scoped_lock lock0(m0->lock);
+		std::scoped_lock lock1(m1->lock);
+		if (m0->template IsModified<DirtySource::Cpu>(off0, bytes0) ||
+		    m0->template IsModified<DirtySource::Gpu>(off0, bytes0) ||
+		    m1->template IsModified<DirtySource::Cpu>(0, bytes1) ||
+		    m1->template IsModified<DirtySource::Gpu>(0, bytes1)) {
+			return false;
+		}
+		return write_fn();
 	}
 
 private:
 	static constexpr size_t REGION_COUNT = TRACKER_ADDRESS_SIZE / TRACKER_REGION_SIZE;
-	inline static thread_local const MemoryTracker* s_upload_owner = nullptr;
+	struct UploadOwnerTag {};
+	static const MemoryTracker*& UploadOwnerSlot() noexcept {
+		return Common::FastTls::Slot<const MemoryTracker*, UploadOwnerTag>::Get();
+	}
 
 	void CheckNotInUploadCallback() const noexcept {
-		if (s_upload_owner == this) {
-			EXIT("memory tracker re-entered from upload callback\n");
+		if (__builtin_expect(m_active_upload_callbacks.load(std::memory_order_relaxed) != 0u, 0)) {
+			if (UploadOwnerSlot() == this) {
+				EXIT("memory tracker re-entered from upload callback\n");
+			}
 		}
 	}
 
@@ -175,6 +267,8 @@ private:
 	std::vector<std::unique_ptr<RegionManager>>    m_region_storage;
 	std::mutex                                     m_region_mutex;
 	std::mutex                                     m_bda_sync_mutex;
+	std::atomic<uint32_t>                          m_active_upload_callbacks {0};
+	std::atomic<bool>                              m_has_bda_sync {false};
 	RangeSet                                       m_bda_sync;
 	PageManager&                                   m_page_manager;
 };

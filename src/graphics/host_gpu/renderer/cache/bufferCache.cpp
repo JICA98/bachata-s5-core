@@ -89,6 +89,21 @@ bool UfcMetadataSerialOwner() {
     return GpuColorMetadataPolicy::SerialOwner(GuestGpu::IsGpuThread(),GpuPipeline::OnBack(),
         back!=nullptr,!back||back->Idle());
 }
+bool DsSerialOwner() noexcept {
+    if (!GuestGpu::IsGpuThread()) return false;
+    if (GpuPipeline::OnBack()) return true;
+    const auto* back = GpuPipeline::BackIfCreated();
+    return back == nullptr || back->Idle();
+}
+// Safe for read-only mirror/copy queries on Front when no compute/UAV-writing Back job is in flight;
+// concurrent Back read-only draws synchronize mirror/page-table updates via m_gpu_modified_mutex.
+bool DsReadOwner() noexcept {
+    if (!GuestGpu::IsGpuThread()) return false;
+    if (GpuPipeline::OnBack()) return true;
+    if (!GpuPipeline::HasPendingComputeWrites()) return true;
+    const auto* back = GpuPipeline::BackIfCreated();
+    return back == nullptr || back->Idle();
+}
 bool HotSamplerWitnessEnabled() {
     static const bool enabled=[] {
         const char* v=std::getenv("KYTY_DS_HOT_SAMPLER_WITNESS");
@@ -170,9 +185,13 @@ void BufferCache::Register(BufferId id) {
     }
     // A new native owner invalidates only overlapping producer certificates.
     // No proof may outlive reuse of its actual destination range.
-    if(m_exact_producer_reads.Active()) {
+    if(m_exact_producer_reads.Active() || m_large_copies.Active()) {
         const auto& buffer=m_slot_buffers[id];
-        m_exact_producer_reads.Invalidate(buffer.CpuAddress(),buffer.Size());
+        const std::unique_lock lock(m_gpu_modified_mutex);
+        if(m_exact_producer_reads.Active())
+            m_exact_producer_reads.Invalidate(buffer.CpuAddress(),buffer.Size());
+        if(m_large_copies.Active())
+            m_large_copies.TaintSrc(buffer.CpuAddress(),buffer.Size());
     }
 	ChangeRegister<true>(id);
 }
@@ -184,9 +203,13 @@ void BufferCache::Unregister(BufferId id) {
         const auto& b=m_slot_buffers[id];
         InvalidateHotSamplerWitness(b.CpuAddress(),b.Size(),"owner_unregister");
     }
-    if(m_exact_producer_reads.Active()) {
+    if(m_exact_producer_reads.Active() || m_large_copies.Active()) {
         const auto& buffer=m_slot_buffers[id];
-        m_exact_producer_reads.Invalidate(buffer.CpuAddress(),buffer.Size());
+        const std::unique_lock lock(m_gpu_modified_mutex);
+        if(m_exact_producer_reads.Active())
+            m_exact_producer_reads.Invalidate(buffer.CpuAddress(),buffer.Size());
+        if(m_large_copies.Active())
+            m_large_copies.TaintSrc(buffer.CpuAddress(),buffer.Size());
     }
 	++m_unregister_epoch;
 	ChangeRegister<false>(id);
@@ -198,11 +221,14 @@ void BufferCache::ChangeRegister(BufferId id) {
 	PageTable::PageRange pages {};
 	EXIT_IF(!(GuestRange {buffer.CpuAddress(), buffer.Size()}.Valid()) ||
 	        !PageTable::TryGetPageRange(buffer.CpuAddress(), buffer.Size(), pages));
-	for (size_t page = pages.first; page < pages.last_exclusive; ++page) {
-		if constexpr (insert) {
-			m_page_table[page] = id;
-		} else {
-			m_page_table[page] = {};
+	{
+		const std::unique_lock lock(m_gpu_modified_mutex);
+		for (size_t page = pages.first; page < pages.last_exclusive; ++page) {
+			if constexpr (insert) {
+				m_page_table[page] = id;
+			} else {
+				m_page_table[page] = {};
+			}
 		}
 	}
 	const auto size_pages = pages.last_exclusive - pages.first;
@@ -337,6 +363,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
                 // owns the dirty bytes. Keep the record itself for witnesses.
                 m_exact_producer_reads.RetireMirrors(address,bytes);
                 m_gpu_modified_ranges.Subtract(address, bytes);
+                m_dirty_subtract_epoch.fetch_add(1, std::memory_order_release);
 		    }
 	    });
 	if (copies.empty()) {
@@ -478,9 +505,9 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 				ranges.emplace_back(copy.srcOffset, copy.size);
 			}
 			// Learn only an exact consumer of the open writer, not a page neighbour.
-			const bool learn = m_readback_lead_enabled && m_readback_reader == 0x16u &&
-			    !GpuPipeline::Enabled() && GpuPipeline::BackIfCreated() == nullptr &&
-			    GuestGpu::IsGpuThread() && writer != 0 && writer == m_scheduler.CurrentTick() &&
+			const bool learn = m_readback_lead_enabled &&
+			    (m_readback_reader == 0x16u || m_readback_reader == 0x15u) &&
+			    DsSerialOwner() && writer != 0 && writer == m_scheduler.CurrentTick() &&
 			    size != 0 && size <= 64 && size <= UINT64_MAX - vaddr &&
 			    WriterTick(vaddr, vaddr + size) == writer &&
 			    std::any_of(copies.begin(), copies.end(), [&](const auto& copy) {
@@ -705,17 +732,16 @@ void BufferCache::RetagShaderWrite(uint64_t vaddr, uint64_t size, uint64_t prepa
 }
 
 void BufferCache::NoteReadbackLeadWrite(uint64_t vaddr, uint64_t size) {
-	if (!GuestGpu::IsGpuThread() || GpuPipeline::Enabled() ||
-	    GpuPipeline::BackIfCreated() != nullptr) return;
+	if (!DsSerialOwner()) return;
 	const auto op = Common::PerfStats::CurrentPm4Opcode();
-    if(op==0x15u || op==0x16u)
-        m_readback_lead.NoteWrite(vaddr,size,m_scheduler.CurrentTick());
+	if (op == 0x15u || op == 0x16u || GpuPipeline::OnBack()) {
+		m_readback_lead.NoteWrite(vaddr, size, m_scheduler.CurrentTick());
+	}
 }
 
 bool BufferCache::ConsumeReadbackLead() {
 	const auto tick = m_scheduler.CurrentTick();
-	const bool safe = GuestGpu::IsGpuThread() && !GpuPipeline::Enabled() &&
-	    GpuPipeline::BackIfCreated() == nullptr && m_scheduler.Active() &&
+	const bool safe = DsSerialOwner() && m_scheduler.Active() &&
 	    !m_scheduler.Current().IsInvalid() && !m_scheduler.Current().IsRendering();
 	return m_readback_lead.Consume(tick, safe);
 }
@@ -725,6 +751,7 @@ void BufferCache::MarkWritten(uint64_t vaddr, uint64_t size) {
     if(m_native_input_proofs.Active())m_native_input_proofs.InvalidateWords(vaddr,size);
     if(m_sampler_witness.active)InvalidateHotSamplerWitness(vaddr,size,"gpu_write");
     if (m_exact_producer_reads.Active()) m_exact_producer_reads.Invalidate(vaddr,size);
+    if (m_large_copies.Active()) m_large_copies.TaintSrc(vaddr,size);
 	PipelineProbe::OnGpuWrite(vaddr, size);
 	if (!m_targeted_readback && !Common::PerfStats::Enabled() &&
 	    !ShaderWriteRetickEnabled()) {
@@ -1037,6 +1064,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	    m_slot_buffers.insert(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0, AllFlags, 16);
 	EXIT_IF(null_id != NULL_BUFFER_ID);
 	SetVulkanObjectNameF(m_graphics.device, GetBuffer(null_id).Handle(), "Kyty.NullBuffer");
+	m_scheduler.SetPreSubmitFlush(&BufferCache::PreSubmitFlushThunk, this);
 	g_fault_cache = this;
 	AddGpuFatalHook(DumpFaultNeighbors);
 	if (LoopGuard::Enabled()) {
@@ -1059,7 +1087,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	     m_graphics.IsMesaTurnip() ? "yes" : "no", HalfRateTiles::kShaderHash);
 	// The re-trace buffer is needed when the default mode is 2, or when live knobs may select it
 	// (unless KYTY_RT_HALF=0 turned the feature off).
-	if (rt_half_mode == HalfRateTiles::kModeAdaptive ||
+	if (rt_half_mode == HalfRateTiles::kModeAdaptive || HalfRateTiles::DsHalfRateEnabled() ||
 	    (std::getenv("KYTY_LIVE_KNOBS") != nullptr && rt_half_mode != HalfRateTiles::kModeOff)) {
 		// rt_half=2 (two dispatches): pass 1 lists edge pixels here, pass 2 dispatches over the compact
 		// list (indirect arguments at offset 0). Its address is baked in when the kernel compiles.
@@ -1159,6 +1187,7 @@ MeshEmulationRing& BufferCache::GetIndirectDrawRing() {
 }
 
 BufferCache::~BufferCache() {
+	m_scheduler.SetPreSubmitFlush(nullptr, nullptr);
 	if (!m_gpu_modified_ranges.Empty()) {
 		EXIT("BufferCache: destroyed with pending GPU-modified ranges\n");
 	}
@@ -1179,6 +1208,9 @@ void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 	}
 	m_memory_tracker.InvalidateRegion(vaddr, size,
 	                                  [this, vaddr, size] { ReadMemory(vaddr, size, true); });
+	if (m_stream_overlays.MayOverlap(vaddr, size)) {
+		InvalidateCleanStreamOverlays(vaddr, size);
+	}
 }
 
 namespace {
@@ -1363,9 +1395,11 @@ bool BufferCache::TryExpandCertifiedColorZero(uint64_t guest,uint64_t bytes,bool
     {
         const std::unique_lock lock(m_gpu_modified_mutex);
         m_gpu_modified_ranges.Subtract(address,bytes);
+        m_dirty_subtract_epoch.fetch_add(1, std::memory_order_release);
         m_color_metadata_fills.Invalidate(address,bytes);
         m_exact_producer_reads.RetireMirrors(address,bytes);
         m_exact_producer_reads.Invalidate(address,bytes);
+        if(m_large_copies.Active())m_large_copies.TaintSrc(address,bytes);
         if(m_native_input_proofs.Active())m_native_input_proofs.InvalidateWords(address,bytes);
     }
     if(expand) {
@@ -1426,9 +1460,11 @@ bool BufferCache::TryOverwriteCompletedFlipLabel(uint64_t guest,uint32_t value) 
     {
         const std::unique_lock lock(m_gpu_modified_mutex);
         m_gpu_modified_ranges.Subtract(page,page_size);
+        m_dirty_subtract_epoch.fetch_add(1, std::memory_order_release);
         if(m_color_metadata_fills.active)m_color_metadata_fills.Invalidate(page,page_size);
         m_exact_producer_reads.RetireMirrors(page,page_size);
         m_exact_producer_reads.Invalidate(page,page_size);
+        if(m_large_copies.Active())m_large_copies.TaintSrc(page,page_size);
         if(m_native_input_proofs.Active())m_native_input_proofs.InvalidateWords(page,page_size);
     }
     if(m_sampler_witness.active)InvalidateHotSamplerWitness(page,page_size,"cpu_flip_label");
@@ -1768,8 +1804,7 @@ void BufferCache::WatchExactProducerInputs(const ExactSmallProducer::Shape& shap
     const bool shared=shape.words==180 && shape.destination.address==DemonsSamplerWitness::Table;
     const bool matrix=shape.words==796 && shape.destination.address==DemonsSrtHot::MatrixBegin;
     if(!shape.Valid() || (!shared && !matrix && !shape.BranchShape()) ||
-       !DemonsSrtHot::Enabled() || !GuestGpu::IsGpuThread() || GpuPipeline::Enabled() ||
-       GpuPipeline::BackIfCreated()!=nullptr)return;
+       !DemonsSrtHot::Enabled() || !DsSerialOwner())return;
     NativeProducerInputProof::Mapping stamp{};
     if(!LibKernel::Memory::GetShaderResourceMappingStamp(stamp.backing,stamp.virt))return;
     m_native_input_proofs.Watch(shape.source.address,shape.source.bytes,stamp);
@@ -1782,7 +1817,7 @@ bool BufferCache::CopyExactProducerInput(uint64_t address,uint64_t bytes,
         !bound.buffer || bound.range==VK_WHOLE_SIZE ||
         adjustment>bound.range || bytes>bound.range-adjustment || bound.offset>UINT64_MAX-adjustment ||
         !GuestRange{address,bytes}.Valid() || !LibKernel::Memory::IsMappedRange(address,bytes) ||
-        !GuestGpu::IsGpuThread() || GpuPipeline::Enabled() || GpuPipeline::BackIfCreated()!=nullptr)
+        !DsSerialOwner())
         return false;
     const auto offset=bound.offset+adjustment;
     // A stream binding is an immutable host-upload snapshot for this command,
@@ -1906,8 +1941,7 @@ bool BufferCache::ArmExactProducer(const ExactSmallProducer::Shape& shape,
         uint32_t adjustment,const ExactSmallProducer::SourceAvailability& availability,
         bool canonical_period796) {
     const auto address=shape.destination.address,bytes=shape.destination.bytes;
-    if(!shape.Valid() || !mapping.Valid() || !GuestGpu::IsGpuThread() ||
-       GpuPipeline::Enabled() || GpuPipeline::BackIfCreated()!=nullptr ||
+    if(!shape.Valid() || !mapping.Valid() || !DsSerialOwner() ||
        !m_targeted_readback || !ShaderWriteRetickEnabled() || !m_scheduler.Active() ||
        m_scheduler.Current().IsInvalid() || !bound.buffer || bound.range==VK_WHOLE_SIZE ||
        adjustment>bound.range || bytes>bound.range-adjustment || bound.offset>UINT64_MAX-adjustment ||
@@ -1924,8 +1958,1291 @@ bool BufferCache::ArmExactProducer(const ExactSmallProducer::Shape& shape,
     ExactSmallProducer::MappingStamp current{};
     if(!LibKernel::Memory::GetShaderResourceMappingStamp(current.backing,current.virtual_mapping) ||
        !(current==mapping))return false;
+    const std::unique_lock lock(m_gpu_modified_mutex);
     return m_exact_producer_reads.Arm(shape,source,params,mapping,tick,UnregisterEpoch(),availability,
                                       canonical_period796);
+}
+
+bool BufferCache::ArmLargeExactCopy(uint64_t src_addr, uint64_t dst_addr,
+                                    uint32_t src_words, uint32_t dst_words,
+                                    uint32_t count, uint32_t period, uint64_t writer_tick,
+                                    std::span<const uint32_t> small_src_snapshot) {
+    if (src_words == 0u || dst_words == 0u || count == 0u || period == 0u || count > dst_words ||
+        !writer_tick || !DsSerialOwner() || !m_scheduler.Active() ||
+        m_scheduler.Current().IsInvalid()) {
+        return false;
+    }
+    const uint32_t needed_src_words = std::min(count, period);
+    if (needed_src_words == 0u || needed_src_words > src_words) return false;
+    const uint64_t dst_bytes = uint64_t {count} * 4u;
+    const uint64_t src_bytes = uint64_t {needed_src_words} * 4u;
+    const bool use_small_snapshot =
+        !small_src_snapshot.empty() && small_src_snapshot.size() == needed_src_words &&
+        needed_src_words <= SmallCopyRecord::MaxWords;
+    if (!use_small_snapshot &&
+        !ExactSmallProducer::Disjoint({src_addr, src_bytes}, {dst_addr, dst_bytes})) {
+        return false;
+    }
+    // Per-read checks in TryReadLargeExactCopy prove exact [address, address+bytes)
+    // GPU-dirty ownership, non-CPU-modified state, no pending publication, owner bounds,
+    // and exact writer tick. Do not reject a whole 4 MiB copy because an unrelated page
+    // inside dst has a pending publication or CPU write.
+    if (!LibKernel::Memory::IsMappedRange(dst_addr, dst_bytes)) {
+        return false;
+    }
+    ExactSmallProducer::MappingStamp mapping {};
+    if (!LibKernel::Memory::GetShaderResourceMappingStamp(mapping.backing, mapping.virtual_mapping) ||
+        !mapping.Valid()) {
+        return false;
+    }
+    if (!use_small_snapshot && !LibKernel::Memory::IsMappedRange(src_addr, src_bytes)) {
+        return false;
+    }
+    const std::unique_lock lock(m_gpu_modified_mutex);
+    m_large_copies.EvictCoveredDst(dst_addr, dst_bytes);
+    if (use_small_snapshot) {
+        m_large_copies.BeginMutate();
+        auto& meta = m_large_copies.small_meta;
+        auto& arr  = m_large_copies.small_entries;
+        size_t idx = meta.size();
+        for (size_t i = 0; i < meta.size(); ++i) {
+            if (meta[i].writer == 0u) { idx = i; break; }
+        }
+        if (idx == meta.size()) {
+            idx = m_large_copies.small_evict % meta.size();
+            m_large_copies.small_evict = idx + 1u;
+            --m_large_copies.small_active;
+        }
+        meta[idx] = {dst_addr, dst_bytes, writer_tick};
+        auto& slot = arr[idx];
+        slot.dst_addr           = dst_addr;
+        slot.dst_bytes          = dst_bytes;
+        slot.count              = count;
+        slot.period             = period;
+        slot.writer             = writer_tick;
+        slot.mapping            = mapping;
+        slot.src_snapshot_words = needed_src_words;
+        std::copy_n(small_src_snapshot.data(), needed_src_words, slot.src_snapshot.data());
+        ++m_large_copies.small_active;
+        m_large_copies.last_small = static_cast<uint32_t>(idx);
+        m_large_copies.NoteDstRange(dst_addr, dst_bytes);
+        m_large_copies.EndMutate();
+        return true;
+    }
+    uint32_t bucket_shift = 12u;
+    while (bucket_shift < 32u && (uint64_t {64u} << bucket_shift) < src_bytes) {
+        ++bucket_shift;
+    }
+    m_large_copies.BeginMutate();
+    auto& arr = m_large_copies.large_entries;
+    size_t idx = arr.size();
+    for (size_t i = 0; i < arr.size(); ++i) {
+        if (arr[i].writer == 0u) { idx = i; break; }
+    }
+    if (idx == arr.size()) {
+        idx = m_large_copies.large_evict % arr.size();
+        m_large_copies.large_evict = idx + 1u;
+        --m_large_copies.large_active;
+    }
+    arr[idx] = {dst_addr, dst_bytes, src_addr, src_bytes, count, period, writer_tick, mapping, 0u, bucket_shift};
+    ++m_large_copies.large_active;
+    m_large_copies.last_large = static_cast<uint32_t>(idx);
+    m_large_copies.NoteDstRange(dst_addr, dst_bytes);
+    m_large_copies.EndMutate();
+    return true;
+}
+
+bool BufferCache::TryReadLargeExactCopy(uint64_t address, void* data, uint64_t bytes) {
+    if (!m_large_copies.Active() || !data || bytes == 0u || bytes > 64u || ((address | bytes) & 3u) != 0u ||
+        !DsReadOwner() || !m_scheduler.Active() || m_scheduler.Current().IsInvalid()) {
+        return false;
+    }
+    if (address < m_large_copies.min_dst || address >= m_large_copies.max_dst ||
+        (m_large_copies.mb_bloom.load(std::memory_order_acquire) & LargeCopyTable::MbBit(address)) == 0u) {
+        return false;
+    }
+    ExactSmallProducer::MappingStamp mapping {};
+    if (!LibKernel::Memory::GetShaderResourceMappingStamp(mapping.backing, mapping.virtual_mapping)) {
+        return false;
+    }
+    const bool has_prio = m_scheduler.HasOutstandingPriorityOperations();
+    const bool has_pub  = m_has_pending_publications.load(std::memory_order_acquire);
+    if ((has_prio && m_scheduler.HasOutstandingPriorityBackingWrite(address, bytes)) ||
+        (has_pub && HasPendingBackingPublication(address, bytes))) {
+        return false;
+    }
+
+    // Lock-free 64-slot verified-page / verified-small-record cache (Front owner).
+    // Valid while dirty_gen, subtract_epoch, large_gen (even seqlock), image_epoch, cur_tick,
+    // mapping, and !has_prio/!has_pub are unchanged, eliminating shared_lock + WriterTick +
+    // HasExactWriterCoverage + HasCachedImageOverlap on repeated SRT reads into the same page.
+    struct VerifiedLargePage {
+        const BufferCache*               owner       = nullptr;
+        uint64_t                         dst_begin   = 0;
+        uint64_t                         dst_end     = 0;
+        uint64_t                         src_begin   = 0; // valid when !is_small
+        uint64_t                         dirty_gen   = 0;
+        uint64_t                         sub_epoch   = 0;
+        uint64_t                         large_gen   = 0;
+        uint64_t                         image_epoch = 0;
+        uint64_t                         cur_tick    = 0;
+        ExactSmallProducer::MappingStamp mapping {};
+        uint32_t                         small_idx   = 0;
+        uint32_t                         period      = 0;
+        uint32_t                         snap_words  = 0;
+        bool                             is_small    = false;
+    };
+    struct VerifiedLargePageTag {};
+    auto& page_cache = Common::FastTls::Slot<std::array<VerifiedLargePage, 64>, VerifiedLargePageTag>::Get();
+    const uint64_t dst_page  = address >> 12u;
+    auto&          p_slot    = page_cache[(dst_page ^ (dst_page >> 6u)) & 63u];
+    const auto     read_dirty_epoch = [&](uint64_t addr) noexcept {
+        return LocalDirtyProofEnabled() ? DirtyProofEpoch(addr)
+                                        : m_gpu_dirty_generation.load(std::memory_order_acquire);
+    };
+    const uint64_t dirty_gen = read_dirty_epoch(address);
+    const uint64_t sub_epoch = m_dirty_subtract_epoch.load(std::memory_order_acquire);
+    const uint64_t large_gen = m_large_copies.generation.load(std::memory_order_acquire);
+    const uint64_t img_epoch = m_texture_cache.ImageRegistrationEpoch();
+    const uint64_t cur_tick  = m_scheduler.CurrentTick();
+    std::array<uint32_t, 16> tmp {};
+    const uint64_t nwords = bytes / 4u;
+
+    if (!has_prio && !has_pub && (large_gen & 1u) == 0u &&
+        p_slot.owner == this && p_slot.large_gen == large_gen && p_slot.dirty_gen == dirty_gen &&
+        p_slot.sub_epoch == sub_epoch && p_slot.image_epoch == img_epoch &&
+        p_slot.cur_tick == cur_tick && p_slot.mapping == mapping &&
+        address >= p_slot.dst_begin && bytes <= p_slot.dst_end - p_slot.dst_begin &&
+        address - p_slot.dst_begin <= p_slot.dst_end - p_slot.dst_begin - bytes) {
+        if (!IsRegionCpuModified(address, bytes)) {
+            if (p_slot.is_small) {
+                const auto& rec       = m_large_copies.small_entries[p_slot.small_idx];
+                const uint64_t first  = (address - p_slot.dst_begin) / 4u;
+                bool ok = true;
+                if (first + nwords <= p_slot.period) {
+                    if (first + nwords <= p_slot.snap_words) {
+                        std::copy_n(rec.src_snapshot.data() + first, nwords, tmp.data());
+                    } else {
+                        ok = false;
+                    }
+                } else {
+                    const uint32_t mask = p_slot.period - 1u;
+                    for (uint64_t i = 0; i < nwords; ++i) {
+                        const uint32_t si = static_cast<uint32_t>(first + i) & mask;
+                        if (si >= p_slot.snap_words) { ok = false; break; }
+                        tmp[i] = rec.src_snapshot[si];
+                    }
+                }
+                std::atomic_thread_fence(std::memory_order_acquire);
+                ExactSmallProducer::MappingStamp after {};
+                if (ok && m_large_copies.generation.load(std::memory_order_acquire) == large_gen &&
+                    read_dirty_epoch(address) == dirty_gen &&
+                    LibKernel::Memory::GetShaderResourceMappingStamp(after.backing, after.virtual_mapping) &&
+                    after == mapping) {
+                    std::memcpy(data, tmp.data(), bytes);
+                    return true;
+                }
+            } else {
+                const uint64_t src = p_slot.src_begin + (address - p_slot.dst_begin);
+                const uint64_t src_dirty_before = read_dirty_epoch(src);
+                if (!IsRegionCpuModified(src, bytes) &&
+                    !HasGpuDirtyBytes(src, bytes) &&
+                    LibKernel::Memory::TryReadBacking(src, tmp.data(), bytes) &&
+                    !IsRegionCpuModified(src, bytes)) {
+                    ExactSmallProducer::MappingStamp after {};
+                    if (m_large_copies.generation.load(std::memory_order_acquire) == large_gen &&
+                        read_dirty_epoch(address) == dirty_gen &&
+                        (read_dirty_epoch(src) == src_dirty_before || !HasGpuDirtyBytes(src, bytes)) &&
+                        LibKernel::Memory::GetShaderResourceMappingStamp(after.backing, after.virtual_mapping) &&
+                        after == mapping) {
+                        std::memcpy(data, tmp.data(), bytes);
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Hold ONE shared_lock over record lookup, writer coverage, page-table owner, and src dirty check.
+    bool     matched_small = false;
+    uint32_t matched_small_idx = 0;
+    uint32_t matched_snap_words = 0;
+    uint64_t src_addr      = 0;
+    uint64_t first_idx     = 0;
+    uint32_t period        = 0;
+    bool     identity_span = false;
+    bool     can_cache_page = false;
+    uint64_t cache_dst_begin = 0;
+    uint64_t cache_dst_end   = 0;
+    uint64_t cache_src_begin = 0;
+    {
+        const std::shared_lock lock(m_gpu_modified_mutex);
+        const uint64_t exact_writer = WriterTick(address, address + bytes);
+        if (!exact_writer) return false;
+
+        // O(1) MRU lookup first (95%+ of hits are 0x207b00000 large record or latest small record).
+        const SmallCopyRecord* small_rec = nullptr;
+        const LargeCopyRecord* large_rec = nullptr;
+        if (m_large_copies.small_active != 0u) {
+            const uint32_t hint = m_large_copies.last_small;
+            const auto&    hm   = m_large_copies.small_meta[hint];
+            if (hm.writer == exact_writer && address >= hm.dst_addr && bytes <= hm.dst_bytes &&
+                address - hm.dst_addr <= hm.dst_bytes - bytes) {
+                small_rec = &m_large_copies.small_entries[hint];
+                matched_small_idx = hint;
+            }
+        }
+        if (!small_rec && m_large_copies.large_active != 0u) {
+            const uint32_t hint = m_large_copies.last_large;
+            const auto&    hr   = m_large_copies.large_entries[hint];
+            if (hr.writer == exact_writer && address >= hr.dst_addr && bytes <= hr.dst_bytes &&
+                address - hr.dst_addr <= hr.dst_bytes - bytes) {
+                large_rec = &hr;
+            }
+        }
+        if (!small_rec && !large_rec && m_large_copies.small_active != 0u) {
+            const auto& meta = m_large_copies.small_meta;
+            for (uint32_t i = 0; i < static_cast<uint32_t>(meta.size()); ++i) {
+                const auto& m = meta[i];
+                if (m.writer == exact_writer && address >= m.dst_addr && bytes <= m.dst_bytes &&
+                    address - m.dst_addr <= m.dst_bytes - bytes) {
+                    small_rec = &m_large_copies.small_entries[i];
+                    matched_small_idx = i;
+                    m_large_copies.last_small = i;
+                    break;
+                }
+            }
+        }
+        if (!small_rec && !large_rec && m_large_copies.large_active != 0u) {
+            const auto& arr = m_large_copies.large_entries;
+            for (uint32_t i = 0; i < static_cast<uint32_t>(arr.size()); ++i) {
+                const auto& r = arr[i];
+                if (r.writer == exact_writer && address >= r.dst_addr && bytes <= r.dst_bytes &&
+                    address - r.dst_addr <= r.dst_bytes - bytes) {
+                    large_rec = &r;
+                    m_large_copies.last_large = i;
+                    break;
+                }
+            }
+        }
+        if (!small_rec && !large_rec) return false;
+
+        const auto& rec_map = large_rec ? large_rec->mapping : small_rec->mapping;
+        if (!(mapping == rec_map)) return false;
+        const uint64_t dst_addr  = large_rec ? large_rec->dst_addr  : small_rec->dst_addr;
+        const uint64_t dst_bytes = large_rec ? large_rec->dst_bytes : small_rec->dst_bytes;
+        const uint32_t count     = large_rec ? large_rec->count     : small_rec->count;
+        period                   = large_rec ? large_rec->period    : small_rec->period;
+        first_idx                = (address - dst_addr) / 4u;
+        if (first_idx + nwords > count) return false;
+        identity_span = first_idx + nwords <= period;
+        const bool pow2_period = (period & (period - 1u)) == 0u;
+        if (!identity_span && !pow2_period) return false;
+
+        if (!m_gpu_modified_ranges.Contains(address, bytes) ||
+            !HasExactWriterCoverage(m_write_ticks, m_pending_writes, cur_tick,
+                                    address, address + bytes, exact_writer)) {
+            return false;
+        }
+        const auto* owner_id = m_page_table.Find(address >> PageTable::kPageBits);
+        if (!owner_id || !*owner_id || IsBufferInvalid(*owner_id) ||
+            !m_slot_buffers[*owner_id].IsInBounds(address, bytes)) {
+            return false;
+        }
+
+        if (small_rec) {
+            matched_small      = true;
+            matched_snap_words = small_rec->src_snapshot_words;
+            if (identity_span) {
+                if (first_idx + nwords > small_rec->src_snapshot_words) return false;
+                std::copy_n(small_rec->src_snapshot.data() + first_idx, nwords, tmp.data());
+            } else {
+                const uint32_t mask = period - 1u;
+                for (uint64_t i = 0; i < nwords; ++i) {
+                    const uint32_t src_idx = static_cast<uint32_t>(first_idx + i) & mask;
+                    if (src_idx >= small_rec->src_snapshot_words) return false;
+                    tmp[i] = small_rec->src_snapshot[src_idx];
+                }
+            }
+            // Attempt whole-record proof for lock-free small-record caching (fits inside 1 page).
+            if (!has_prio && !has_pub && (dst_addr >> 12u) == ((dst_addr + dst_bytes - 1u) >> 12u) &&
+                m_gpu_modified_ranges.Contains(dst_addr, dst_bytes) &&
+                WriterTick(dst_addr, dst_addr + dst_bytes) == exact_writer &&
+                HasExactWriterCoverage(m_write_ticks, m_pending_writes, cur_tick,
+                                       dst_addr, dst_addr + dst_bytes, exact_writer) &&
+                m_slot_buffers[*owner_id].IsInBounds(dst_addr, dst_bytes)) {
+                can_cache_page  = true;
+                cache_dst_begin = dst_addr;
+                cache_dst_end   = dst_addr + dst_bytes;
+            }
+        } else {
+            src_addr = large_rec->src_addr;
+            auto src_bucket_clean = [&](uint64_t src_off, uint64_t len) noexcept {
+                if (!large_rec->src_dirty_mask) return true;
+                const uint32_t b0 = static_cast<uint32_t>(std::min<uint64_t>(src_off >> large_rec->src_bucket_shift, 63u));
+                const uint32_t b1 = static_cast<uint32_t>(std::min<uint64_t>((src_off + len - 1u) >> large_rec->src_bucket_shift, 63u));
+                const uint64_t mask = (~uint64_t {0} >> (63u - (b1 - b0))) << b0;
+                return (large_rec->src_dirty_mask & mask) == 0u;
+            };
+            if (identity_span) {
+                const uint64_t src_off = first_idx * 4u;
+                const uint64_t src     = src_addr + src_off;
+                if (!src_bucket_clean(src_off, bytes) || m_gpu_modified_ranges.Intersects(src, bytes)) {
+                    return false;
+                }
+                // Attempt 4 KiB page-slice proof for lock-free large-copy caching.
+                if (!has_prio && !has_pub) {
+                    const uint64_t p_begin = std::max(dst_addr, dst_page << 12u);
+                    const uint64_t id_end  = dst_addr + uint64_t {std::min(count, period)} * 4u;
+                    const uint64_t p_end   = std::min(id_end, (dst_page + 1u) << 12u);
+                    if (p_begin <= address && address + bytes <= p_end) {
+                        const uint64_t p_len     = p_end - p_begin;
+                        const uint64_t src_p_off = p_begin - dst_addr;
+                        const uint64_t src_p     = src_addr + src_p_off;
+                        if (m_gpu_modified_ranges.Contains(p_begin, p_len) &&
+                            WriterTick(p_begin, p_end) == exact_writer &&
+                            HasExactWriterCoverage(m_write_ticks, m_pending_writes, cur_tick,
+                                                   p_begin, p_end, exact_writer) &&
+                            m_slot_buffers[*owner_id].IsInBounds(p_begin, p_len) &&
+                            src_bucket_clean(src_p_off, p_len) &&
+                            !m_gpu_modified_ranges.Intersects(src_p, p_len)) {
+                            can_cache_page  = true;
+                            cache_dst_begin = p_begin;
+                            cache_dst_end   = p_end;
+                            cache_src_begin = src_p;
+                        }
+                    }
+                }
+            } else {
+                const uint32_t mask = period - 1u;
+                for (uint64_t i = 0; i < nwords; ++i) {
+                    const uint64_t src_off = uint64_t {static_cast<uint32_t>(first_idx + i) & mask} * 4u;
+                    const uint64_t src     = src_addr + src_off;
+                    if (!src_bucket_clean(src_off, 4u) || m_gpu_modified_ranges.Intersects(src, 4u)) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    if (IsRegionCpuModified(address, bytes) || m_texture_cache.HasCachedImageOverlap(address, bytes)) {
+        return false;
+    }
+    if (!matched_small) {
+        const auto dirty_gen_before = m_gpu_dirty_generation.load(std::memory_order_acquire);
+        if (identity_span) {
+            const uint64_t src = src_addr + first_idx * 4u;
+            if ((has_prio && m_scheduler.HasOutstandingPriorityBackingWrite(src, bytes)) ||
+                (has_pub && HasPendingBackingPublication(src, bytes)) || IsRegionCpuModified(src, bytes) ||
+                m_texture_cache.HasCachedImageOverlap(src, bytes) ||
+                !LibKernel::Memory::TryReadBacking(src, tmp.data(), bytes) ||
+                IsRegionCpuModified(src, bytes) ||
+                (m_gpu_dirty_generation.load(std::memory_order_acquire) != dirty_gen_before &&
+                 HasGpuDirtyBytes(src, bytes))) {
+                return false;
+            }
+        } else {
+            const uint32_t mask = period - 1u;
+            for (uint64_t i = 0; i < nwords; ++i) {
+                const uint64_t src = src_addr + uint64_t {static_cast<uint32_t>(first_idx + i) & mask} * 4u;
+                if ((has_prio && m_scheduler.HasOutstandingPriorityBackingWrite(src, 4u)) ||
+                    (has_pub && HasPendingBackingPublication(src, 4u)) || IsRegionCpuModified(src, 4u) ||
+                    m_texture_cache.HasCachedImageOverlap(src, 4u) ||
+                    !LibKernel::Memory::TryReadBacking(src, &tmp[i], 4u) ||
+                    IsRegionCpuModified(src, 4u) ||
+                    (m_gpu_dirty_generation.load(std::memory_order_acquire) != dirty_gen_before &&
+                     HasGpuDirtyBytes(src, 4u))) {
+                    return false;
+                }
+            }
+        }
+    }
+    ExactSmallProducer::MappingStamp after {};
+    if (!LibKernel::Memory::GetShaderResourceMappingStamp(after.backing, after.virtual_mapping) ||
+        !(after == mapping)) {
+        return false;
+    }
+    // Populate verified-page cache if page-wide image overlap is clean and no epochs moved.
+    if (can_cache_page && (large_gen & 1u) == 0u &&
+        m_large_copies.generation.load(std::memory_order_acquire) == large_gen &&
+        read_dirty_epoch(address) == dirty_gen &&
+        m_dirty_subtract_epoch.load(std::memory_order_acquire) == sub_epoch &&
+        m_texture_cache.ImageRegistrationEpoch() == img_epoch &&
+        !m_texture_cache.HasCachedImageOverlap(cache_dst_begin, cache_dst_end - cache_dst_begin) &&
+        (matched_small || !m_texture_cache.HasCachedImageOverlap(cache_src_begin, cache_dst_end - cache_dst_begin)) &&
+        m_texture_cache.ImageRegistrationEpoch() == img_epoch) {
+        p_slot = {
+            .owner       = this,
+            .dst_begin   = cache_dst_begin,
+            .dst_end     = cache_dst_end,
+            .src_begin   = cache_src_begin,
+            .dirty_gen   = dirty_gen,
+            .sub_epoch   = sub_epoch,
+            .large_gen   = large_gen,
+            .image_epoch = img_epoch,
+            .cur_tick    = cur_tick,
+            .mapping     = mapping,
+            .small_idx   = matched_small_idx,
+            .period      = period,
+            .snap_words  = matched_snap_words,
+            .is_small    = matched_small,
+        };
+    }
+    std::memcpy(data, tmp.data(), bytes);
+    return true;
+}
+
+void BufferCache::PreSubmitFlushThunk(void* user) {
+    static_cast<BufferCache*>(user)->FlushAllStreamOverlaysForSubmit();
+}
+
+void BufferCache::InvalidateCleanStreamOverlays(uint64_t vaddr, uint64_t size) {
+    if (!m_stream_overlays.MayOverlap(vaddr, size)) return;
+    const uint64_t page_begin = Common::AlignDown(vaddr, CACHING_PAGESIZE);
+    const uint64_t raw_end    = size <= UINT64_MAX - vaddr ? vaddr + size : UINT64_MAX;
+    const uint64_t page_end =
+        raw_end <= UINT64_MAX - (CACHING_PAGESIZE - 1u)
+            ? Common::AlignUp(raw_end, CACHING_PAGESIZE)
+            : UINT64_MAX;
+    const std::unique_lock lock(m_gpu_modified_mutex);
+    if (!m_stream_overlays.active) return;
+    bool changed = false;
+    for (uint32_t ai = 0; ai < m_stream_overlays.active; ++ai) {
+        auto& ov = m_stream_overlays.entries[m_stream_overlays.active_slots[ai]];
+        if (!ov.dst_bytes) continue;
+        if (!ov.clean_page && ov.dirty_backing) continue;
+        const uint64_t lo = ov.clean_page ? page_begin : vaddr;
+        const uint64_t hi = ov.clean_page ? page_end : raw_end;
+        if (lo < ov.dst_addr + ov.dst_bytes && ov.dst_addr < hi) {
+            ov.dst_bytes     = 0;
+            ov.writer_tick   = 0;
+            ov.stream_buf    = nullptr;
+            ov.dirty_backing = false;
+            ov.clean_page    = false;
+            changed          = true;
+        }
+    }
+    if (changed) m_stream_overlays.RebuildIndex();
+}
+
+bool BufferCache::TryReadStreamOverlay(uint64_t address, void* data, uint64_t bytes) {
+    if (!data || bytes == 0u || !m_stream_overlays.MayHit(address) ||
+        !DsReadOwner() || !m_scheduler.Active() || m_scheduler.Current().IsInvalid()) {
+        return false;
+    }
+    bool                             dirty = false;
+    ExactSmallProducer::MappingStamp ov_mapping {};
+    uint64_t                         gen_before = 0;
+    {
+        const std::shared_lock lock(m_gpu_modified_mutex);
+        if (!m_stream_overlays.active) return false;
+        const StreamOverlay* found = nullptr;
+        const uint16_t h = m_stream_overlays.active_hash[StreamOverlayTable::HashActive(address)];
+        if (h != 0u) {
+            const auto& cand = m_stream_overlays.entries[h - 1u];
+            if (cand.dst_bytes && address >= cand.dst_addr && bytes <= cand.dst_bytes &&
+                address - cand.dst_addr <= cand.dst_bytes - bytes) {
+                found = &cand;
+            }
+        }
+        if (found == nullptr) {
+            for (uint32_t ai = 0; ai < m_stream_overlays.active; ++ai) {
+                const auto& cand = m_stream_overlays.entries[m_stream_overlays.active_slots[ai]];
+                if (cand.dst_bytes && address >= cand.dst_addr && bytes <= cand.dst_bytes &&
+                    address - cand.dst_addr <= cand.dst_bytes - bytes) {
+                    found = &cand;
+                    break;
+                }
+            }
+        }
+        if (found == nullptr) return false;
+        dirty      = found->dirty_backing;
+        ov_mapping = found->mapping;
+        gen_before = LocalDirtyProofEnabled()
+                         ? DirtyProofEpoch(address)
+                         : m_gpu_dirty_generation.load(std::memory_order_acquire);
+        if (!dirty) {
+            const uint64_t known_gpu    = m_scheduler.GetMasterSemaphore().KnownGpuTick();
+            const uint64_t exact_writer = WriterTick(address, address + bytes);
+            if (exact_writer != found->writer_tick &&
+                !(exact_writer == 0u && found->writer_tick <= known_gpu)) {
+                return false;
+            }
+        }
+        const uint8_t* src =
+            reinterpret_cast<const uint8_t*>(found->cpu_words.data()) + (address - found->dst_addr);
+        std::memcpy(data, src, static_cast<size_t>(bytes));
+    }
+    // Validate external invariants outside m_gpu_modified_mutex (preserves lock ordering with
+    // TextureCache::m_lock and MemoryTracker).
+    ExactSmallProducer::MappingStamp mapping {};
+    if (!LibKernel::Memory::GetShaderResourceMappingStamp(mapping.backing, mapping.virtual_mapping) ||
+        !(ov_mapping == mapping)) {
+        return false;
+    }
+    if ((m_scheduler.HasOutstandingPriorityOperations() &&
+         m_scheduler.HasOutstandingPriorityBackingWrite(address, bytes)) ||
+        (m_has_pending_publications.load(std::memory_order_acquire) &&
+         HasPendingBackingPublication(address, bytes))) {
+        return false;
+    }
+    if (!dirty) {
+        const uint64_t gen_after = LocalDirtyProofEnabled()
+                                       ? DirtyProofEpoch(address)
+                                       : m_gpu_dirty_generation.load(std::memory_order_acquire);
+        if (IsRegionCpuModified(address, bytes) ||
+            m_texture_cache.HasCachedImageOverlap(address, bytes) ||
+            gen_after != gen_before) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void BufferCache::FlushStreamOverlays(uint64_t vaddr, uint64_t size, bool invalidate_cpu_copy) {
+    if (m_flushing_overlays || !m_stream_overlays.HasActive()) return;
+    const bool whole = (vaddr == 0u && size == 0u) || size > UINT64_MAX - vaddr;
+    if (!whole) {
+        if (!invalidate_cpu_copy) {
+            if (!m_stream_overlays.MayOverlapDirty(vaddr, size)) return;
+        } else if (!m_stream_overlays.MayOverlap(vaddr, size)) {
+            return;
+        }
+    } else if (!invalidate_cpu_copy && !m_stream_overlays.HasDirty()) {
+        return;
+    }
+    const uint64_t end = whole ? UINT64_MAX : vaddr + size;
+
+    struct PendingFlush {
+        size_t   slot;
+        uint64_t dst_addr;
+        uint64_t dst_bytes;
+        Buffer*  stream_buf;
+        uint64_t stream_offset;
+        bool     clean_page;
+    };
+    std::array<PendingFlush, StreamOverlayTable::MaxSlots> flushes;
+    size_t flush_count = 0;
+    bool   need_meta_update = false;
+    {
+        const std::shared_lock lock(m_gpu_modified_mutex);
+        if (!m_stream_overlays.active) return;
+        if (!invalidate_cpu_copy) {
+            for (uint32_t di = 0; di < m_stream_overlays.dirty_count; ++di) {
+                const size_t i = m_stream_overlays.dirty_slots[di];
+                const auto& ov = m_stream_overlays.entries[i];
+                if (!ov.dst_bytes || !ov.dirty_backing) continue;
+                if (!whole && (end <= ov.dst_addr || vaddr >= ov.dst_addr + ov.dst_bytes)) continue;
+                if (ov.stream_buf != nullptr) {
+                    flushes[flush_count++] = {i, ov.dst_addr, ov.dst_bytes, ov.stream_buf, ov.stream_offset,
+                                              ov.clean_page};
+                    need_meta_update = true;
+                }
+            }
+        } else {
+            for (uint32_t ai = 0; ai < m_stream_overlays.active; ++ai) {
+                const size_t i = m_stream_overlays.active_slots[ai];
+                const auto& ov = m_stream_overlays.entries[i];
+                if (!ov.dst_bytes) continue;
+                if (!whole && (end <= ov.dst_addr || vaddr >= ov.dst_addr + ov.dst_bytes)) continue;
+                if (ov.dirty_backing && ov.stream_buf != nullptr) {
+                    flushes[flush_count++] = {i, ov.dst_addr, ov.dst_bytes, ov.stream_buf, ov.stream_offset,
+                                              ov.clean_page};
+                }
+                need_meta_update = true;
+            }
+        }
+    }
+    if (!need_meta_update) return;
+
+    struct FlushGuard {
+        bool& flag;
+        ~FlushGuard() { flag = false; }
+    };
+    m_flushing_overlays = true;
+    FlushGuard guard {m_flushing_overlays};
+
+    if (flush_count != 0u && m_scheduler.Recording()) {
+        // Never touch m_memory_tracker here (FlushAllStreamOverlaysForSubmit can fire inside
+        // UploadCopies via PreSubmitFlushThunk). InvalidateCleanStreamOverlays already cleared any
+        // clean_page overlay whose page was claimed by a guest CPU write.
+        auto& command = m_scheduler.Current();
+        command.EndRendering(PassEnd::Buffer);
+        const auto native = command.Handle();
+        vk::MemoryBarrier pre {};
+        pre.srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite |
+                            vk::AccessFlagBits::eHostWrite | vk::AccessFlagBits::eTransferRead |
+                            vk::AccessFlagBits::eTransferWrite;
+        pre.dstAccessMask = vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite;
+        native.pipelineBarrier(
+            vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
+            vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion, 1, &pre, 0,
+            nullptr, 0, nullptr);
+        for (size_t i = 0; i < flush_count; ++i) {
+            const auto& f = flushes[i];
+            const auto* owner = m_page_table.Find(f.dst_addr >> PageTable::kPageBits);
+            const BufferId id = (owner && *owner && !IsBufferInvalid(*owner) &&
+                                 m_slot_buffers[*owner].IsInBounds(f.dst_addr, f.dst_bytes))
+                                    ? *owner
+                                    : FindBuffer(f.dst_addr, f.dst_bytes);
+            auto& dst_buf = m_slot_buffers[id];
+            TouchBuffer(dst_buf);
+            const vk::BufferCopy copy {f.stream_offset, dst_buf.Offset(f.dst_addr), f.dst_bytes};
+            native.copyBuffer(f.stream_buf->Handle(), dst_buf.Handle(), 1, &copy);
+        }
+        vk::MemoryBarrier post {};
+        post.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+        post.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+        native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                               vk::PipelineStageFlagBits::eAllCommands,
+                               vk::DependencyFlagBits::eByRegion, 1, &post, 0, nullptr, 0, nullptr);
+    }
+
+    const uint64_t cur_tick = m_scheduler.CurrentTick();
+    {
+        const std::unique_lock lock(m_gpu_modified_mutex);
+        for (size_t i = 0; i < flush_count; ++i) {
+            auto& ov = m_stream_overlays.entries[flushes[i].slot];
+            if (!ov.dst_bytes) continue;
+            if (ov.clean_page) {
+                // Clean-page overlays are already in guest backing and now in Vulkan too;
+                // drop the slot so clean tables don't consume overlay slots unnecessarily.
+                ov.dst_bytes     = 0;
+                ov.writer_tick   = 0;
+                ov.stream_buf    = nullptr;
+                ov.dirty_backing = false;
+                ov.clean_page    = false;
+            } else {
+                ov.dirty_backing = false;
+                ov.stream_buf    = nullptr;
+                ov.writer_tick   = cur_tick;
+            }
+        }
+        if (invalidate_cpu_copy) {
+            for (uint32_t ai = 0; ai < m_stream_overlays.active; ++ai) {
+                auto& ov = m_stream_overlays.entries[m_stream_overlays.active_slots[ai]];
+                if (!ov.dst_bytes) continue;
+                if (!whole && (end <= ov.dst_addr || vaddr >= ov.dst_addr + ov.dst_bytes)) continue;
+                ov.dst_bytes     = 0;
+                ov.writer_tick   = 0;
+                ov.stream_buf    = nullptr;
+                ov.dirty_backing = false;
+                ov.clean_page    = false;
+            }
+        }
+        m_stream_overlays.RebuildIndex();
+    }
+}
+
+void BufferCache::FlushAllStreamOverlaysForSubmit() {
+    if (!m_stream_overlays.HasDirty()) return;
+    FlushStreamOverlays(0, 0, false);
+    const std::unique_lock lock(m_gpu_modified_mutex);
+    StampPendingWrites();
+}
+
+bool BufferCache::TryBypassExactSmallProducer(uint64_t src_addr, uint64_t dst_addr,
+                                              uint64_t par_addr, uint32_t src_words,
+                                              uint32_t dst_words, uint32_t thread_group_x) {
+    static const bool enabled = [] {
+        if (!DemonsSrtHot::Enabled()) return false;
+        const char* v = std::getenv("KYTY_DS_0X22_BYPASS");
+        return !(v != nullptr && v[0] == '0' && v[1] == '\0');
+    }();
+    static std::atomic<uint64_t> ref_size {0}, ref_param {0}, ref_src_dirty {0}, dma_copies {0};
+    static std::atomic<uint64_t> ref_dst_notgpu {0}, ref_dst_cpumod {0}, ref_dst_img {0},
+        ref_dst_pub {0}, ref_dst_owner {0}, ref_dst_unmap {0};
+    if (!enabled || !DsSerialOwner() || !m_scheduler.Active() || m_scheduler.Current().IsInvalid() ||
+        src_words == 0u || dst_words == 0u || thread_group_x == 0u) {
+        return false;
+    }
+
+    // 1. Read 16-byte params [count, period, ...] from active overlay or clean guest backing.
+    std::array<uint32_t, 4> pwords {};
+    bool p_ok = TryReadStreamOverlay(par_addr, pwords.data(), sizeof(pwords));
+    if (!p_ok) {
+        p_ok = !HasGpuDirtyBytes(par_addr, sizeof(pwords)) &&
+               !HasPendingBackingPublication(par_addr, sizeof(pwords)) &&
+               !m_texture_cache.HasCachedImageOverlap(par_addr, sizeof(pwords)) &&
+               LibKernel::Memory::TryReadBacking(par_addr, pwords.data(), sizeof(pwords));
+    }
+    const uint32_t count  = pwords[0];
+    const uint32_t period = pwords[1];
+    if (!p_ok || count == 0u || period == 0u || count > dst_words ||
+        uint64_t {thread_group_x} * 64u < uint64_t {count}) {
+        ref_param.fetch_add(1u, std::memory_order_relaxed);
+        return false;
+    }
+    const uint32_t needed_src = std::min(count, period);
+    if (needed_src == 0u || needed_src > src_words) {
+        ref_param.fetch_add(1u, std::memory_order_relaxed);
+        return false;
+    }
+
+    const uint64_t dst_bytes = uint64_t {count} * 4u;
+    const uint64_t src_bytes = uint64_t {needed_src} * 4u;
+    if (!ExactSmallProducer::Disjoint({src_addr, src_bytes}, {dst_addr, dst_bytes}) ||
+        !LibKernel::Memory::IsMappedRange(dst_addr, dst_bytes)) {
+        ref_dst_unmap.fetch_add(1u, std::memory_order_relaxed);
+        return false;
+    }
+
+    // Helper: hardware vkCmdCopyBuffer fallback when count <= period (pure linear memcpy)
+    // and CPU bypass is not eligible (large copy > MaxWords or GPU-dirty source).
+    const auto try_dma_copy = [&](bool src_clean) -> bool {
+        if (count > period || !LibKernel::Memory::IsMappedRange(src_addr, dst_bytes) ||
+            m_texture_cache.HasCachedImageOverlap(src_addr, dst_bytes) ||
+            m_texture_cache.HasCachedImageOverlap(dst_addr, dst_bytes) ||
+            (m_has_pending_publications.load(std::memory_order_acquire) &&
+             (HasPendingBackingPublication(src_addr, dst_bytes) ||
+              HasPendingBackingPublication(dst_addr, dst_bytes))) ||
+            (m_scheduler.HasOutstandingPriorityOperations() &&
+             (m_scheduler.HasOutstandingPriorityBackingWrite(src_addr, dst_bytes) ||
+              m_scheduler.HasOutstandingPriorityBackingWrite(dst_addr, dst_bytes)))) {
+            return false;
+        }
+        CopyBuffer(dst_addr, src_addr, dst_bytes, false, false);
+        {
+            const std::unique_lock lock(m_gpu_modified_mutex);
+            StampPendingWrites();
+            m_large_copies.EvictCoveredDst(dst_addr, dst_bytes);
+            m_large_copies.TaintSrc(dst_addr, dst_bytes);
+            if (m_exact_producer_reads.Active()) m_exact_producer_reads.Invalidate(dst_addr, dst_bytes);
+            if (m_native_input_proofs.Active()) m_native_input_proofs.InvalidateWords(dst_addr, dst_bytes);
+        }
+        if (src_clean && count > StreamOverlayTable::MaxWords &&
+            IsRegionGpuModified(dst_addr, dst_bytes)) {
+            (void)ArmLargeExactCopy(src_addr, dst_addr, src_words, dst_words, count, period,
+                                    m_scheduler.CurrentTick());
+        }
+        dma_copies.fetch_add(1u, std::memory_order_relaxed);
+        return true;
+    };
+
+    if (dst_words > StreamOverlayTable::MaxWords || count > StreamOverlayTable::MaxWords) {
+        const bool src_clean = !HasGpuDirtyBytes(src_addr, src_bytes) &&
+                               !HasPendingBackingPublication(src_addr, src_bytes) &&
+                               !m_texture_cache.HasCachedImageOverlap(src_addr, src_bytes);
+        if (try_dma_copy(src_clean)) return true;
+        ref_size.fetch_add(1u, std::memory_order_relaxed);
+        return false;
+    }
+
+    // Allow bypass for any mapped, resident buffer — including CPU-modified pages (such as
+    // 0x20ec7ff60 -> 0x20ec7ff70 on the same 4 KiB page!) when not GPU-modified.
+    const bool dst_was_gpu  = m_gpu_modified_ranges.Contains(dst_addr, dst_bytes);
+    const bool dst_page_gpu = dst_was_gpu || m_memory_tracker.IsRegionGpuModified(dst_addr, dst_bytes);
+    const bool dst_cpumod   = IsRegionCpuModified(dst_addr, dst_bytes);
+    if (dst_cpumod && dst_page_gpu) {
+        ref_dst_cpumod.fetch_add(1u, std::memory_order_relaxed);
+        return false;
+    }
+    if (m_texture_cache.HasCachedImageOverlap(dst_addr, dst_bytes)) {
+        ref_dst_img.fetch_add(1u, std::memory_order_relaxed);
+        return false;
+    }
+    if ((m_has_pending_publications.load(std::memory_order_acquire) &&
+         HasPendingBackingPublication(dst_addr, dst_bytes)) ||
+        (m_scheduler.HasOutstandingPriorityOperations() &&
+         m_scheduler.HasOutstandingPriorityBackingWrite(dst_addr, dst_bytes))) {
+        ref_dst_pub.fetch_add(1u, std::memory_order_relaxed);
+        return false;
+    }
+    const auto* dst_owner = m_page_table.Find(dst_addr >> PageTable::kPageBits);
+    if (!dst_cpumod &&
+        (!dst_owner || !*dst_owner || IsBufferInvalid(*dst_owner) ||
+         !m_slot_buffers[*dst_owner].IsInBounds(dst_addr, dst_bytes))) {
+        ref_dst_owner.fetch_add(1u, std::memory_order_relaxed);
+        return false;
+    }
+
+    // 2. Read source words from active overlay, large-copy mirror, or clean guest backing.
+    m_overlay_src_scratch.resize(needed_src);
+    bool s_ok = TryReadStreamOverlay(src_addr, m_overlay_src_scratch.data(), src_bytes) ||
+                TryReadLargeExactCopy(src_addr, m_overlay_src_scratch.data(), src_bytes);
+    if (!s_ok) {
+        s_ok = !HasGpuDirtyBytes(src_addr, src_bytes) &&
+               !HasPendingBackingPublication(src_addr, src_bytes) &&
+               !m_texture_cache.HasCachedImageOverlap(src_addr, src_bytes) &&
+               LibKernel::Memory::TryReadBacking(src_addr, m_overlay_src_scratch.data(), src_bytes);
+    }
+    if (!s_ok) {
+        if (try_dma_copy(false)) return true;
+        ref_src_dirty.fetch_add(1u, std::memory_order_relaxed);
+        return false;
+    }
+
+    ExactSmallProducer::MappingStamp mapping {};
+    if (!LibKernel::Memory::GetShaderResourceMappingStamp(mapping.backing, mapping.virtual_mapping) ||
+        !mapping.Valid()) {
+        return false;
+    }
+
+    // 3. Compute exact output words (verified bit-exact for all 1 <= period, tid <= 4352) BEFORE
+    //    modifying page/overlay state so any clean-page WriteBackingIfClean is atomic.
+    m_overlay_out_scratch.resize(count);
+    if (count <= period) {
+        std::memcpy(m_overlay_out_scratch.data(), m_overlay_src_scratch.data(), dst_bytes);
+    } else if ((period & (period - 1u)) == 0u) {
+        const uint32_t mask = period - 1u;
+        for (uint32_t i = 0; i < count; ++i) {
+            m_overlay_out_scratch[i] = m_overlay_src_scratch[i & mask];
+        }
+    } else {
+        uint32_t idx = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            m_overlay_out_scratch[i] = m_overlay_src_scratch[idx];
+            if (++idx == period) idx = 0;
+        }
+    }
+
+    // Fast path for CPU-modified, non-GPU-modified destinations (e.g. 0x20ec7ff60 -> 0x20ec7ff70
+    // on the same 4 KiB page): write the computed bytes directly into guest backing and leave the
+    // page CPU-modified so the next ObtainBuffer uploads or streams it natively without any GPU
+    // dispatch, render-pass break, or GPU-modified readback stall!
+    if (dst_cpumod) {
+        LibKernel::Memory::WriteBacking(dst_addr, m_overlay_out_scratch.data(), dst_bytes);
+        bool gpu_state_changed = false;
+        if (m_stream_overlays.MayOverlap(dst_addr, dst_bytes)) {
+            InvalidateCleanStreamOverlays(dst_addr, dst_bytes);
+            gpu_state_changed = true;
+        }
+        {
+            const std::unique_lock lock(m_gpu_modified_mutex);
+            m_large_copies.EvictCoveredDst(dst_addr, dst_bytes);
+            m_large_copies.TaintSrc(dst_addr, dst_bytes);
+            if (m_exact_producer_reads.Active() && m_exact_producer_reads.Invalidate(dst_addr, dst_bytes)) {
+                gpu_state_changed = true;
+            }
+            if (m_native_input_proofs.Active()) {
+                m_native_input_proofs.InvalidateWords(dst_addr, dst_bytes);
+                gpu_state_changed = true;
+            }
+            if (m_color_metadata_fills.active) {
+                m_color_metadata_fills.Invalidate(dst_addr, dst_bytes);
+                gpu_state_changed = true;
+            }
+            if (gpu_state_changed) {
+                m_gpu_dirty_generation.fetch_add(1, std::memory_order_release);
+            }
+        }
+        return true;
+    }
+
+    // For clean pages (neither CPU- nor GPU-modified), write the exact bytes straight into guest
+    // backing under RegionManager::lock and keep the page CLEAN (PROT_READ). That way guest CPU
+    // reads never fault, guest CPU writes use the normal clean OpenWriteWindow path (never calling
+    // SendCommandSync / DrainForFront), and ResourceMemo never hits GPU-dirty refusals on them!
+    bool using_clean_page = false;
+    if (!dst_page_gpu) {
+        using_clean_page = m_memory_tracker.WriteBackingIfClean(dst_addr, dst_bytes, [&] {
+            LibKernel::Memory::WriteBacking(dst_addr, m_overlay_out_scratch.data(), dst_bytes);
+            return true;
+        });
+        if (!using_clean_page) {
+            if (!m_memory_tracker.MarkCleanRangeGpuModified(dst_addr, dst_bytes)) {
+                ref_dst_notgpu.fetch_add(1u, std::memory_order_relaxed);
+                return false;
+            }
+        }
+    } else if (!dst_was_gpu) {
+        if (!m_memory_tracker.MarkCleanRangeGpuModified(dst_addr, dst_bytes)) {
+            ref_dst_notgpu.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+    }
+
+    // 4. Flush only if a dirty existing overlay PARTIALLY overlaps dst (neither disjoint nor covered),
+    //    or if all 512 slots are dirty with no reusable slot. Use true LRU + protect hot SRT tables.
+    const uint64_t dst_end = dst_addr + dst_bytes;
+    bool partial_dirty_overlap = false;
+    size_t target_slot   = StreamOverlayTable::MaxSlots;
+    size_t free_slot     = StreamOverlayTable::MaxSlots;
+    size_t clean_lru     = StreamOverlayTable::MaxSlots;
+    uint64_t clean_seq   = UINT64_MAX;
+    size_t pinned_lru    = StreamOverlayTable::MaxSlots;
+    uint64_t pinned_seq  = UINT64_MAX;
+    {
+        const std::shared_lock lock(m_gpu_modified_mutex);
+        for (size_t i = 0; i < m_stream_overlays.entries.size(); ++i) {
+            const auto& ov = m_stream_overlays.entries[i];
+            if (!ov.dst_bytes) {
+                if (free_slot == StreamOverlayTable::MaxSlots) free_slot = i;
+                continue;
+            }
+            if (ov.dst_addr == dst_addr && ov.dst_bytes == dst_bytes) {
+                target_slot = i;
+            } else if (dst_addr < ov.dst_addr + ov.dst_bytes && ov.dst_addr < dst_end) {
+                const bool covered = dst_addr <= ov.dst_addr && dst_end >= ov.dst_addr + ov.dst_bytes;
+                if (!covered && ov.dirty_backing) {
+                    partial_dirty_overlap = true;
+                }
+            }
+            if (!ov.dirty_backing) {
+                if (StreamOverlayTable::IsPinnedSrt(ov.dst_addr, ov.dst_bytes)) {
+                    if (ov.lru_seq < pinned_seq) {
+                        pinned_seq = ov.lru_seq;
+                        pinned_lru = i;
+                    }
+                } else if (ov.lru_seq < clean_seq) {
+                    clean_seq = ov.lru_seq;
+                    clean_lru = i;
+                }
+            }
+        }
+    }
+    if (partial_dirty_overlap) {
+        FlushStreamOverlays(dst_addr, dst_bytes, false);
+    }
+    if (target_slot == StreamOverlayTable::MaxSlots) {
+        if (free_slot != StreamOverlayTable::MaxSlots) {
+            target_slot = free_slot;
+        } else if (clean_lru != StreamOverlayTable::MaxSlots) {
+            target_slot = clean_lru;
+        } else if (pinned_lru != StreamOverlayTable::MaxSlots) {
+            target_slot = pinned_lru;
+        } else {
+            FlushStreamOverlays(0, 0, false);
+            const std::shared_lock lock(m_gpu_modified_mutex);
+            size_t oldest = 0;
+            uint64_t oldest_seq = UINT64_MAX;
+            for (size_t i = 0; i < m_stream_overlays.entries.size(); ++i) {
+                const auto& ov = m_stream_overlays.entries[i];
+                if (!ov.dst_bytes) {
+                    oldest = i;
+                    break;
+                }
+                if (!StreamOverlayTable::IsPinnedSrt(ov.dst_addr, ov.dst_bytes) &&
+                    ov.lru_seq < oldest_seq) {
+                    oldest_seq = ov.lru_seq;
+                    oldest     = i;
+                }
+            }
+            target_slot = oldest;
+        }
+    }
+
+    // 5. Reserve immutable slice in SmallReadStream preserving exact (dst_addr % align) so every
+    //    sub-slice offset adjustment matches the page-aligned backing buffer identically.
+    const auto& limits = m_graphics.physical_device_properties.limits;
+    const uint64_t align = std::max<uint64_t>(
+        {limits.minUniformBufferOffsetAlignment, m_graphics.StorageMinAlignment(), uint64_t {64u}});
+    const uint64_t pad = dst_addr & (align - 1u);
+    auto& stream = SmallReadStream();
+    auto [mapped, base_off] = stream.Map(pad + dst_bytes, align, false);
+    if (mapped == nullptr) return false;
+    std::memcpy(mapped + pad, m_overlay_out_scratch.data(), static_cast<size_t>(dst_bytes));
+    stream.Commit();
+    const uint64_t stream_offset = base_off + pad;
+
+    // 6. Install overlay & update dirty tracking WITHOUT ending the active Vulkan render pass!
+    const bool rp_was_open = m_scheduler.Current().IsRendering();
+    const uint64_t tick    = m_scheduler.CurrentTick();
+    {
+        const std::unique_lock lock(m_gpu_modified_mutex);
+        if (!using_clean_page && !dst_was_gpu && m_gpu_modified_ranges.AddIfChanged(dst_addr, dst_bytes)) {
+            if (UntouchedSrtRegions::Enabled()) m_untouched_srt.Mark(dst_addr, dst_bytes);
+            const auto epoch = s_dirty_gap_epoch.fetch_add(1, std::memory_order_relaxed);
+            if (LocalDirtyProofEnabled() || LocalDirtyGapEnabled()) {
+                m_local_dirty_epoch.Expand(dst_addr, dst_bytes, epoch);
+            }
+            m_dirty_gap_epoch = epoch;
+        }
+        m_gpu_dirty_generation.fetch_add(1, std::memory_order_release);
+        m_large_copies.EvictCoveredDst(dst_addr, dst_bytes);
+        m_large_copies.TaintSrc(dst_addr, dst_bytes);
+        if (m_exact_producer_reads.Active()) m_exact_producer_reads.Invalidate(dst_addr, dst_bytes);
+        if (m_native_input_proofs.Active()) m_native_input_proofs.InvalidateWords(dst_addr, dst_bytes);
+        if (m_color_metadata_fills.active) m_color_metadata_fills.Invalidate(dst_addr, dst_bytes);
+
+        // Retire any other overlay entries overlapped by [dst_addr, dst_end).
+        for (size_t i = 0; i < m_stream_overlays.entries.size(); ++i) {
+            if (i == target_slot) continue;
+            auto& other = m_stream_overlays.entries[i];
+            if (!other.dst_bytes) continue;
+            if (dst_addr < other.dst_addr + other.dst_bytes && other.dst_addr < dst_end) {
+                other.dst_bytes     = 0;
+                other.writer_tick   = 0;
+                other.stream_buf    = nullptr;
+                other.dirty_backing = false;
+                other.clean_page    = false;
+            }
+        }
+        auto& ov         = m_stream_overlays.entries[target_slot];
+        ov.dst_addr      = dst_addr;
+        ov.dst_bytes     = dst_bytes;
+        ov.stream_buf    = &stream;
+        ov.stream_offset = stream_offset;
+        ov.writer_tick   = tick;
+        ov.lru_seq       = ++m_stream_overlays.lru_clock;
+        ov.mapping       = mapping;
+        ov.dirty_backing = true;
+        ov.clean_page    = using_clean_page;
+        ov.cpu_words.assign(m_overlay_out_scratch.begin(), m_overlay_out_scratch.end());
+        m_stream_overlays.RebuildIndex();
+    }
+    // Dekker post-check: if a guest thread raced to claim the clean page for CPU writes right
+    // between WriteBackingIfClean and installing ov, drop ov immediately (guest backing already
+    // has our bytes plus the CPU's newer writes).
+    if (using_clean_page && IsRegionCpuModified(dst_addr, dst_bytes)) {
+        InvalidateCleanStreamOverlays(dst_addr, dst_bytes);
+    }
+    if (m_walk_journal != nullptr) {
+        m_walk_journal->Note(dst_addr, dst_end);
+    }
+    if (!using_clean_page) {
+        MarkWritten(dst_addr, dst_bytes);
+    }
+
+    (void)rp_was_open;
+    return true;
+}
+
+bool BufferCache::TryBypassSmallFillProducer(uint64_t srt_addr,
+                                             std::span<const uint32_t> expected_vsharp,
+                                             uint32_t thread_group_x) {
+    static const bool enabled = [] {
+        if (!DemonsSrtHot::Enabled()) return false;
+        const char* v = std::getenv("KYTY_DS_0XA5_BYPASS");
+        return !(v != nullptr && v[0] == '0' && v[1] == '\0');
+    }();
+    if (!enabled || !DsSerialOwner() || !m_scheduler.Active() || m_scheduler.Current().IsInvalid() ||
+        thread_group_x == 0u || expected_vsharp.size() != 4u) {
+        return false;
+    }
+    const auto read_clean = [&](uint64_t addr, void* out, uint64_t bytes) -> bool {
+        if (TryReadStreamOverlay(addr, out, bytes) || TryReadLargeExactCopy(addr, out, bytes)) {
+            return true;
+        }
+        return !HasGpuDirtyBytes(addr, bytes) && !HasPendingBackingPublication(addr, bytes) &&
+               !m_texture_cache.HasCachedImageOverlap(addr, bytes) &&
+               LibKernel::Memory::TryReadBacking(addr, out, bytes);
+    };
+    uint64_t inner_raw = 0;
+    uint64_t inner_f   = 0;
+    if (!read_clean(srt_addr, &inner_raw, sizeof(inner_raw)) ||
+        !Kernel::AddressFold::FoldSpan(inner_raw, 32u, &inner_f)) {
+        return false;
+    }
+    std::array<uint32_t, 8> words {};
+    if (!read_clean(inner_f, words.data(), sizeof(words))) {
+        return false;
+    }
+    if (words[4] != expected_vsharp[0] || words[5] != expected_vsharp[1] ||
+        words[6] != expected_vsharp[2] || words[7] != expected_vsharp[3]) {
+        return false;
+    }
+    const uint32_t start_idx   = words[0];
+    const uint32_t count       = words[1];
+    const uint32_t fill_val    = words[2];
+    const uint32_t stride      = (words[5] >> 16u) & 0x3fffu;
+    const uint32_t num_records = words[6];
+    if (count == 0u) {
+        return true;
+    }
+    if (stride != 4u || count > StreamOverlayTable::MaxWords ||
+        uint64_t {start_idx} + uint64_t {count} > uint64_t {num_records} ||
+        uint64_t {thread_group_x} * 64u < uint64_t {count}) {
+        return false;
+    }
+    const uint64_t base_raw  = (uint64_t {words[5] & 0xffffu} << 32u) | uint64_t {words[4]};
+    const uint64_t dst_raw   = base_raw + uint64_t {start_idx} * 4u;
+    const uint64_t dst_bytes = uint64_t {count} * 4u;
+    uint64_t       dst_addr  = 0;
+    if (!Kernel::AddressFold::FoldSpan(dst_raw, dst_bytes, &dst_addr) ||
+        !LibKernel::Memory::IsMappedRange(dst_addr, dst_bytes)) {
+        return false;
+    }
+    const bool dst_was_gpu  = m_gpu_modified_ranges.Contains(dst_addr, dst_bytes);
+    const bool dst_page_gpu = dst_was_gpu || m_memory_tracker.IsRegionGpuModified(dst_addr, dst_bytes);
+    const bool dst_cpumod   = IsRegionCpuModified(dst_addr, dst_bytes);
+    if ((dst_cpumod && dst_page_gpu) || m_texture_cache.HasCachedImageOverlap(dst_addr, dst_bytes) ||
+        (m_has_pending_publications.load(std::memory_order_acquire) &&
+         HasPendingBackingPublication(dst_addr, dst_bytes)) ||
+        (m_scheduler.HasOutstandingPriorityOperations() &&
+         m_scheduler.HasOutstandingPriorityBackingWrite(dst_addr, dst_bytes))) {
+        return false;
+    }
+    const auto* dst_owner = m_page_table.Find(dst_addr >> PageTable::kPageBits);
+    if (!dst_cpumod &&
+        (!dst_owner || !*dst_owner || IsBufferInvalid(*dst_owner) ||
+         !m_slot_buffers[*dst_owner].IsInBounds(dst_addr, dst_bytes))) {
+        return false;
+    }
+    ExactSmallProducer::MappingStamp mapping {};
+    if (!LibKernel::Memory::GetShaderResourceMappingStamp(mapping.backing, mapping.virtual_mapping) ||
+        !mapping.Valid()) {
+        return false;
+    }
+    m_overlay_out_scratch.assign(count, fill_val);
+    const bool rp_was_open = m_scheduler.Current().IsRendering();
+    if (dst_cpumod) {
+        LibKernel::Memory::WriteBacking(dst_addr, m_overlay_out_scratch.data(), dst_bytes);
+        bool gpu_state_changed = false;
+        if (m_stream_overlays.MayOverlap(dst_addr, dst_bytes)) {
+            InvalidateCleanStreamOverlays(dst_addr, dst_bytes);
+            gpu_state_changed = true;
+        }
+        {
+            const std::unique_lock lock(m_gpu_modified_mutex);
+            m_large_copies.EvictCoveredDst(dst_addr, dst_bytes);
+            m_large_copies.TaintSrc(dst_addr, dst_bytes);
+            if (m_exact_producer_reads.Active() && m_exact_producer_reads.Invalidate(dst_addr, dst_bytes)) {
+                gpu_state_changed = true;
+            }
+            if (m_native_input_proofs.Active()) {
+                m_native_input_proofs.InvalidateWords(dst_addr, dst_bytes);
+                gpu_state_changed = true;
+            }
+            if (m_color_metadata_fills.active) {
+                m_color_metadata_fills.Invalidate(dst_addr, dst_bytes);
+                gpu_state_changed = true;
+            }
+            if (gpu_state_changed) {
+                m_gpu_dirty_generation.fetch_add(1, std::memory_order_release);
+            }
+        }
+    } else {
+        bool using_clean_page = false;
+        if (!dst_page_gpu) {
+            using_clean_page = m_memory_tracker.WriteBackingIfClean(dst_addr, dst_bytes, [&] {
+                LibKernel::Memory::WriteBacking(dst_addr, m_overlay_out_scratch.data(), dst_bytes);
+                return true;
+            });
+            if (!using_clean_page && !m_memory_tracker.MarkCleanRangeGpuModified(dst_addr, dst_bytes)) {
+                return false;
+            }
+        } else if (!dst_was_gpu && !m_memory_tracker.MarkCleanRangeGpuModified(dst_addr, dst_bytes)) {
+            return false;
+        }
+        const uint64_t dst_end = dst_addr + dst_bytes;
+        bool partial_dirty_overlap = false;
+        size_t target_slot = StreamOverlayTable::MaxSlots, free_slot = StreamOverlayTable::MaxSlots;
+        size_t clean_lru = StreamOverlayTable::MaxSlots, pinned_lru = StreamOverlayTable::MaxSlots;
+        uint64_t clean_seq = UINT64_MAX, pinned_seq = UINT64_MAX;
+        {
+            const std::shared_lock lock(m_gpu_modified_mutex);
+            for (size_t i = 0; i < m_stream_overlays.entries.size(); ++i) {
+                const auto& ov = m_stream_overlays.entries[i];
+                if (!ov.dst_bytes) {
+                    if (free_slot == StreamOverlayTable::MaxSlots) free_slot = i;
+                    continue;
+                }
+                if (ov.dst_addr == dst_addr && ov.dst_bytes == dst_bytes) {
+                    target_slot = i;
+                } else if (dst_addr < ov.dst_addr + ov.dst_bytes && ov.dst_addr < dst_end) {
+                    const bool covered = dst_addr <= ov.dst_addr && dst_end >= ov.dst_addr + ov.dst_bytes;
+                    if (!covered && ov.dirty_backing) partial_dirty_overlap = true;
+                }
+                if (!ov.dirty_backing) {
+                    if (StreamOverlayTable::IsPinnedSrt(ov.dst_addr, ov.dst_bytes)) {
+                        if (ov.lru_seq < pinned_seq) { pinned_seq = ov.lru_seq; pinned_lru = i; }
+                    } else if (ov.lru_seq < clean_seq) {
+                        clean_seq = ov.lru_seq; clean_lru = i;
+                    }
+                }
+            }
+        }
+        if (partial_dirty_overlap) FlushStreamOverlays(dst_addr, dst_bytes, false);
+        if (target_slot == StreamOverlayTable::MaxSlots) {
+            if (free_slot != StreamOverlayTable::MaxSlots) target_slot = free_slot;
+            else if (clean_lru != StreamOverlayTable::MaxSlots) target_slot = clean_lru;
+            else if (pinned_lru != StreamOverlayTable::MaxSlots) target_slot = pinned_lru;
+            else {
+                FlushStreamOverlays(0, 0, false);
+                const std::shared_lock lock(m_gpu_modified_mutex);
+                size_t oldest = 0; uint64_t oldest_seq = UINT64_MAX;
+                for (size_t i = 0; i < m_stream_overlays.entries.size(); ++i) {
+                    const auto& ov = m_stream_overlays.entries[i];
+                    if (!ov.dst_bytes) { oldest = i; break; }
+                    if (!StreamOverlayTable::IsPinnedSrt(ov.dst_addr, ov.dst_bytes) && ov.lru_seq < oldest_seq) {
+                        oldest_seq = ov.lru_seq; oldest = i;
+                    }
+                }
+                target_slot = oldest;
+            }
+        }
+        const auto& limits = m_graphics.physical_device_properties.limits;
+        const uint64_t align = std::max<uint64_t>(
+            {limits.minUniformBufferOffsetAlignment, m_graphics.StorageMinAlignment(), uint64_t {64u}});
+        const uint64_t pad = dst_addr & (align - 1u);
+        auto& stream = SmallReadStream();
+        auto [mapped, base_off] = stream.Map(pad + dst_bytes, align, false);
+        if (mapped == nullptr) return false;
+        std::memcpy(mapped + pad, m_overlay_out_scratch.data(), static_cast<size_t>(dst_bytes));
+        stream.Commit();
+        const uint64_t stream_offset = base_off + pad;
+        const uint64_t tick = m_scheduler.CurrentTick();
+        {
+            const std::unique_lock lock(m_gpu_modified_mutex);
+            if (!using_clean_page && !dst_was_gpu && m_gpu_modified_ranges.AddIfChanged(dst_addr, dst_bytes)) {
+                if (UntouchedSrtRegions::Enabled()) m_untouched_srt.Mark(dst_addr, dst_bytes);
+                const auto epoch = s_dirty_gap_epoch.fetch_add(1, std::memory_order_relaxed);
+                if (LocalDirtyProofEnabled() || LocalDirtyGapEnabled()) {
+                    m_local_dirty_epoch.Expand(dst_addr, dst_bytes, epoch);
+                }
+                m_dirty_gap_epoch = epoch;
+            }
+            m_gpu_dirty_generation.fetch_add(1, std::memory_order_release);
+            m_large_copies.EvictCoveredDst(dst_addr, dst_bytes);
+            m_large_copies.TaintSrc(dst_addr, dst_bytes);
+            if (m_exact_producer_reads.Active()) m_exact_producer_reads.Invalidate(dst_addr, dst_bytes);
+            if (m_native_input_proofs.Active()) m_native_input_proofs.InvalidateWords(dst_addr, dst_bytes);
+            if (m_color_metadata_fills.active) m_color_metadata_fills.Invalidate(dst_addr, dst_bytes);
+            for (size_t i = 0; i < m_stream_overlays.entries.size(); ++i) {
+                if (i == target_slot) continue;
+                auto& other = m_stream_overlays.entries[i];
+                if (!other.dst_bytes) continue;
+                if (dst_addr < other.dst_addr + other.dst_bytes && other.dst_addr < dst_end) {
+                    other.dst_bytes = 0; other.writer_tick = 0; other.stream_buf = nullptr;
+                    other.dirty_backing = false; other.clean_page = false;
+                }
+            }
+            auto& ov         = m_stream_overlays.entries[target_slot];
+            ov.dst_addr      = dst_addr;
+            ov.dst_bytes     = dst_bytes;
+            ov.stream_buf    = &stream;
+            ov.stream_offset = stream_offset;
+            ov.writer_tick   = tick;
+            ov.lru_seq       = ++m_stream_overlays.lru_clock;
+            ov.mapping       = mapping;
+            ov.dirty_backing = true;
+            ov.clean_page    = using_clean_page;
+            ov.cpu_words.assign(m_overlay_out_scratch.begin(), m_overlay_out_scratch.end());
+            m_stream_overlays.RebuildIndex();
+        }
+        if (using_clean_page && IsRegionCpuModified(dst_addr, dst_bytes)) {
+            InvalidateCleanStreamOverlays(dst_addr, dst_bytes);
+        }
+        if (m_walk_journal != nullptr) m_walk_journal->Note(dst_addr, dst_end);
+        if (!using_clean_page) MarkWritten(dst_addr, dst_bytes);
+    }
+    (void)rp_was_open;
+    return true;
+}
+
+const char* BufferCache::ExplainLargeCopyMiss(uint64_t address, uint64_t bytes,
+                                              uint64_t expected_writer) const {
+    if (!m_large_copies.Active()) return "inactive";
+    for (const auto& r: m_large_copies.large_entries) {
+        if (!r.writer || address < r.dst_addr || bytes > r.dst_bytes ||
+            address - r.dst_addr > r.dst_bytes - bytes) continue;
+        if (r.writer != expected_writer) return "large_writer_mismatch";
+        const uint64_t first_idx = (address - r.dst_addr) / 4u;
+        if (first_idx + bytes / 4u > r.count) return "large_oob_count";
+        const uint64_t src_off = first_idx * 4u;
+        const uint32_t b0 = static_cast<uint32_t>(std::min<uint64_t>(src_off >> r.src_bucket_shift, 63u));
+        if (r.src_dirty_mask & (uint64_t {1u} << b0)) return "large_src_bucket_tainted";
+        return "large_src_or_owner_check";
+    }
+    for (const auto& r: m_large_copies.small_entries) {
+        if (!r.writer || address < r.dst_addr || bytes > r.dst_bytes ||
+            address - r.dst_addr > r.dst_bytes - bytes) continue;
+        if (r.writer != expected_writer) return "small_writer_mismatch";
+        return "small_owner_or_mapping";
+    }
+    return "no_record";
 }
 
 // Exact read-only SRT view: the full canonical producer is an identity.
@@ -1937,8 +3254,7 @@ const uint8_t* BufferCache::ExactProducerMirrorBytes(uint64_t address,uint64_t b
         ExactSmallProducer::MappingStamp* result_stamp) {
     if(!bytes || bytes>ExactProducerMirror::MatrixBytes || ((address|bytes)&3u) ||
        !m_exact_producer_reads.Active() ||
-       !DemonsSrtHot::Enabled() || !GuestGpu::IsGpuThread() || GpuPipeline::Enabled() ||
-       GpuPipeline::BackIfCreated()!=nullptr || !m_scheduler.Active() ||
+       !DemonsSrtHot::Enabled() || !DsReadOwner() || !m_scheduler.Active() ||
        m_scheduler.Current().IsInvalid() || m_exact_mirror_bda_open)return nullptr;
     auto* record=m_exact_producer_reads.FindMirrorSpan(address,bytes);
     if(!record)return nullptr;
@@ -1980,10 +3296,15 @@ const uint8_t* BufferCache::ExactProducerMirrorBytes(uint64_t address,uint64_t b
 
 bool BufferCache::TryReadExactProducer(uint64_t address,void* data,uint64_t bytes,uint64_t shader,
                                        bool ordinary_matrix_run) {
+    if (m_stream_overlays.HasActive() && TryReadStreamOverlay(address, data, bytes)) {
+        return true;
+    }
+    if (m_large_copies.Active() && TryReadLargeExactCopy(address, data, bytes)) {
+        return true;
+    }
     if ((!m_exact_producer_reads.Active() && shader!=DemonsSrtHot::MatrixReaderShader) ||
        !data || !shader || bytes==0 || bytes>64u ||
-       ((address|bytes)&3u) || !GuestGpu::IsGpuThread() ||
-       GpuPipeline::Enabled() || GpuPipeline::BackIfCreated()!=nullptr || !m_scheduler.Active() ||
+       ((address|bytes)&3u) || !DsReadOwner() || !m_scheduler.Active() ||
        m_scheduler.Current().IsInvalid())return false;
     const auto opcode=Common::PerfStats::CurrentPm4Opcode();
     if (ordinary_matrix_run && !DemonsSrtHot::MatrixRun(shader,opcode,address,bytes)) return false;
@@ -2093,7 +3414,7 @@ ExactSmallProducer::ReadRecord* BufferCache::CertifiedProducerDescriptor(uint64_
         if (failure) *failure = reason;
         return nullptr;
     };
-    if(!GuestGpu::IsGpuThread() || GpuPipeline::Enabled() || GpuPipeline::BackIfCreated()!=nullptr)
+    if(!DsReadOwner())
         return refuse("descriptor_thread");
     if(!m_scheduler.Active() || m_scheduler.Current().IsInvalid() || (address&3u))
         return refuse("descriptor_scope");
@@ -2169,6 +3490,13 @@ const char* BufferCache::PrepareNativeDsBufferClear(uint64_t address, uint64_t r
 
 // Prepare the possible Vulkan samplers from the certified writer, as the PC heap path does.
 bool BufferCache::GetProducerSamplerMirror(uint64_t address, ProducerSamplerDomain::Samplers& output) {
+    if (!m_sampler_witness.pending && m_stream_overlays.HasActive()) {
+        ProducerSamplerDomain::Descriptor raw {};
+        if (TryReadStreamOverlay(address, raw.data(), sizeof(raw))) {
+            output.assign(1, raw);
+            return true;
+        }
+    }
     // A fully certified descriptor is a singleton; retain ordinary memo
     // semantics without rebuilding a candidate-domain vector for this writer.
     if(!m_sampler_witness.pending)if(const auto* exact=ExactProducerMirrorBytes(address,16)) {
@@ -2244,8 +3572,7 @@ bool BufferCache::TryReadMeasuredIndirectSrt(uint64_t address, void* data, uint6
             : MeasuredIndirectRead::TargetIndex(opcode,shader,address,bytes,ordinary_scalar);
     if (!data || target==UINT32_MAX ||
         !DemonsSrtHot::Enabled() || !m_targeted_readback || !ShaderWriteRetickEnabled() ||
-        !GuestGpu::IsGpuThread() || GpuPipeline::Enabled() || GpuPipeline::BackIfCreated()!=nullptr ||
-        !m_scheduler.Active() || m_scheduler.Current().IsInvalid()) return false;
+        !DsSerialOwner() || !m_scheduler.Active() || m_scheduler.Current().IsInvalid()) return false;
     const auto current=m_scheduler.CurrentTick();
     const auto* slot=m_page_table.Find(address>>PageTable::kPageBits);
     if(!slot || !*slot || IsBufferInvalid(*slot))return false;
@@ -2340,8 +3667,9 @@ bool BufferCache::TryReadMeasuredIndirectSrt(uint64_t address, void* data, uint6
         static thread_local std::array<uint64_t,MeasuredIndirectRead::TargetCount+1> slow{};
         const auto event=++slow[target];
         if(event<=16 || (event&(event-1))==0)Log::WriteToConsoleAndLog(fmt::format(
-            "[DS_INDIRECT_WRITER_CANDIDATE] op=0x{:x} reader={:016x} address=0x{:x} bytes={} tick={} wait_ns={} word0={:08x} candidate={:016x} begin=0x{:x} size={} evidence=bound_write_not_actual_store\n",
-            opcode,shader,address,bytes,writer,wait_ns,values[0],candidate.shader,candidate.address,candidate.bytes));
+            "[DS_INDIRECT_WRITER_CANDIDATE] op=0x{:x} reader={:016x} address=0x{:x} bytes={} tick={} wait_ns={} word0={:08x} candidate={:016x} begin=0x{:x} size={} large_miss={} evidence=bound_write_not_actual_store\n",
+            opcode,shader,address,bytes,writer,wait_ns,values[0],candidate.shader,candidate.address,candidate.bytes,
+            ExplainLargeCopyMiss(address,bytes,writer)));
     }
     std::memcpy(data,values.data(),bytes);
     return true;
@@ -2357,8 +3685,7 @@ bool BufferCache::TryReadShaderBytesBeforePagePublication(uint64_t vaddr, void* 
 	}();
 	uint64_t folded = 0;
 	if (!enabled || !m_targeted_readback || !ShaderWriteRetickEnabled() ||
-	    !GuestGpu::IsGpuThread() || GpuPipeline::Enabled() ||
-	    GpuPipeline::BackIfCreated() != nullptr || data == nullptr ||
+	    !DsSerialOwner() || data == nullptr ||
 	    size == 0 || size > 64 || !Kernel::AddressFold::FoldSpan(vaddr, size, &folded)) {
 		return false;
 	}
@@ -2462,8 +3789,8 @@ bool BufferCache::TryReadShaderBytesBeforePagePublication(uint64_t vaddr, void* 
 std::shared_ptr<const NativeSrtSnapshot> BufferCache::CaptureNativeShaderTable(uint64_t vaddr,
                                                                              uint64_t size) {
 	uint64_t address = 0;
-	if (!m_targeted_readback || !ShaderWriteRetickEnabled() || !GuestGpu::IsGpuThread() ||
-	    GpuPipeline::Enabled() || GpuPipeline::BackIfCreated() != nullptr || !m_scheduler.Active() ||
+	if (!m_targeted_readback || !ShaderWriteRetickEnabled() || !DsSerialOwner() ||
+	    !m_scheduler.Active() ||
 	    m_scheduler.Current().IsInvalid() || size == 0 || size > 64 || ((vaddr | size) & 3u) != 0 ||
 	    !Kernel::AddressFold::FoldSpan(vaddr, size, &address) || !GuestRange{address, size}.Valid() ||
 	    m_scheduler.HasOutstandingPriorityOperations() ||
@@ -2506,8 +3833,8 @@ std::shared_ptr<const NativeSrtSnapshot> BufferCache::CaptureNativeShaderTable(u
 }
 
 Buffer* BufferCache::NativeSrtWordSource(uint64_t guest,uint64_t& address) {
-    if(!m_targeted_readback || !ShaderWriteRetickEnabled() || !GuestGpu::IsGpuThread() ||
-        GpuPipeline::Enabled() || GpuPipeline::BackIfCreated()!=nullptr || !m_scheduler.Active() ||
+    if(!m_targeted_readback || !ShaderWriteRetickEnabled() || !DsSerialOwner() ||
+        !m_scheduler.Active() ||
         m_scheduler.Current().IsInvalid() || (guest&3u) ||
         !Kernel::AddressFold::FoldSpan(guest,4,&address) || !GuestRange{address,4}.Valid())return nullptr;
     // The normal SRT reader/memo can use the complete exact view. Do not
@@ -2535,7 +3862,7 @@ Buffer* BufferCache::NativeSrtWordSource(uint64_t guest,uint64_t& address) {
 }
 bool BufferCache::CanPreserveDeferredBuffer(uint64_t guest,uint64_t size) {
     uint64_t address=0;
-    if(!GuestGpu::IsGpuThread()||GpuPipeline::Enabled()||GpuPipeline::BackIfCreated()!=nullptr||
+    if(!DsSerialOwner()||
        !Kernel::AddressFold::FoldSpan(guest,size,&address)||!GuestRange{address,size}.Valid()||
        HasPendingBackingPublication(address,size)||IsRegionCpuModified(address,size)||
        m_texture_cache.HasCachedImageOverlap(address,size))return false;
@@ -2649,8 +3976,143 @@ std::shared_ptr<const NativeSrtSnapshot> BufferCache::CaptureNativeShaderWords(
     return {};
 }
 
+std::shared_ptr<const NativeSrtSnapshot> BufferCache::CaptureDeferredNativeShaderWords(
+        std::span<const uint32_t> flat, std::span<const NativeSrtWord> words,
+        std::vector<uint32_t>& patched_flat) {
+    using namespace DemonsMixedSrt;
+    patched_flat.assign(flat.begin(), flat.end());
+    if (flat.empty() || words.empty()) return {};
+    std::array<Word<Buffer>, MaxWords> copies {};
+    std::array<uint64_t, MaxWords>     copy_addrs {};
+    size_t copy_count = 0;
+    const bool can_gpu_copy = flat.size() <= MaxFlatWords && words.size() <= MaxWords &&
+        DsSerialOwner() && m_scheduler.Active() && !m_scheduler.Current().IsInvalid();
+    const auto read_cpu_word = [](uint64_t addr) -> uint32_t {
+        uint32_t v = 0;
+        if (!LibKernel::Memory::TryReadShaderResourceBacking(
+                addr, &v, sizeof(v), true, LibKernel::Memory::ShaderResourceRead::OrdinaryScalar)) {
+            v = 0;
+        }
+        return v;
+    };
+    for (const auto& w: words) {
+        if (w.slot >= patched_flat.size()) continue;
+        uint64_t folded = 0;
+        if (!Kernel::AddressFold::FoldSpan(w.address, 4u, &folded)) {
+            patched_flat[w.slot] = read_cpu_word(w.address);
+            continue;
+        }
+        uint32_t overlay_word = 0;
+        if (TryReadStreamOverlay(folded, &overlay_word, 4u) ||
+            TryReadLargeExactCopy(folded, &overlay_word, 4u)) {
+            patched_flat[w.slot] = overlay_word;
+            continue;
+        }
+        if (can_gpu_copy && copy_count < MaxWords &&
+            m_gpu_modified_ranges.Contains(folded, 4u) &&
+            !HasPendingBackingPublication(folded, 4u) &&
+            !m_texture_cache.HasCachedImageOverlap(folded, 4u)) {
+            const auto* id = m_page_table.Find(folded >> PageTable::kPageBits);
+            if (id != nullptr && *id && !IsBufferInvalid(*id)) {
+                auto& source = m_slot_buffers[*id];
+                if (source.IsInBounds(folded, 4u)) {
+                    copies[copy_count]     = {&source, source.Offset(folded), w.slot};
+                    copy_addrs[copy_count] = w.address;
+                    ++copy_count;
+                    continue;
+                }
+            }
+        }
+        patched_flat[w.slot] = read_cpu_word(w.address);
+    }
+    if (copy_count == 0) return {};
+
+    Plan<Buffer> plan;
+    if (Build<Buffer>(std::span<const Word<Buffer>>(copies.data(), copy_count),
+                      patched_flat.size(), plan)) {
+        constexpr size_t Slots = 1024;
+        const auto stride = Common::AlignUp(uint64_t {MaxFlatWords * sizeof(uint32_t)},
+                                            m_graphics.StorageMinAlignment());
+        if (!m_native_srt_mixed_buffer) {
+            m_native_srt_mixed_buffer = std::make_shared<Buffer>(
+                m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0,
+                vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferDst,
+                Slots * stride);
+            m_native_srt_mixed_slots.resize(Slots);
+        }
+        for (size_t probe = 0; probe < 16; ++probe) {
+            const auto index = m_next_native_srt_mixed_slot++ % Slots;
+            auto& slot = m_native_srt_mixed_slots[index];
+            if (!slot.expired()) continue;
+            auto snapshot = std::make_shared<NativeSrtSnapshot>(NativeSrtSnapshot {
+                m_native_srt_mixed_buffer, index * stride, patched_flat.size() * sizeof(uint32_t)});
+            slot = snapshot;
+            auto& command = m_scheduler.Current();
+            command.EndRendering(PassEnd::Buffer);
+            auto native = command.Handle();
+            std::array<vk::BufferMemoryBarrier, MaxWords + 1> barriers {};
+            std::array<vk::BufferCopy, MaxWords>              regions {};
+            for (size_t i = 0; i < plan.count; ++i) {
+                const auto& r       = plan.ranges[i];
+                auto&       barrier = barriers[i];
+                barrier.srcAccessMask       = vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eHostWrite;
+                barrier.dstAccessMask       = vk::AccessFlagBits::eTransferRead;
+                barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                barrier.buffer              = r.source->Handle();
+                barrier.offset              = r.offset;
+                barrier.size                = 4ull * r.words;
+                regions[i] = vk::BufferCopy {r.offset, snapshot->offset + 4ull * r.slot, 4ull * r.words};
+            }
+            auto& destination = barriers[plan.count];
+            destination.srcAccessMask       = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+            destination.dstAccessMask       = vk::AccessFlagBits::eTransferWrite;
+            destination.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            destination.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            destination.buffer              = snapshot->buffer->Handle();
+            destination.offset              = snapshot->offset;
+            destination.size                = snapshot->bytes;
+            native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
+                                   vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
+                                   0, nullptr, static_cast<uint32_t>(plan.count + 1), barriers.data(),
+                                   0, nullptr);
+            native.updateBuffer(snapshot->buffer->Handle(), snapshot->offset, snapshot->bytes,
+                                patched_flat.data());
+            destination.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+            destination.dstAccessMask = vk::AccessFlagBits::eTransferWrite;
+            native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                                   vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
+                                   0, nullptr, 1, &destination, 0, nullptr);
+            for (size_t first = 0; first < plan.count;) {
+                size_t last = first + 1;
+                while (last < plan.count && plan.ranges[last].source == plan.ranges[first].source) ++last;
+                native.copyBuffer(plan.ranges[first].source->Handle(), snapshot->buffer->Handle(),
+                                  static_cast<uint32_t>(last - first), regions.data() + first);
+                first = last;
+            }
+            for (size_t i = 0; i < plan.count; ++i) {
+                barriers[i].srcAccessMask = vk::AccessFlagBits::eTransferRead;
+                barriers[i].dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+            }
+            destination.dstAccessMask = vk::AccessFlagBits::eShaderRead;
+            native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                                   vk::PipelineStageFlagBits::eAllCommands, vk::DependencyFlagBits::eByRegion,
+                                   0, nullptr, static_cast<uint32_t>(plan.count + 1), barriers.data(),
+                                   0, nullptr);
+            m_scheduler.DeferOperation([snapshot] {});
+            UfcPerf::NoteFastPath(UfcPerf::FastPath::NativeSrtSnapshot);
+            return snapshot;
+        }
+    }
+    // Fallback if all 16 ring probes were occupied: resolve via CPU readback so no placeholder leaks.
+    for (size_t i = 0; i < copy_count; ++i) {
+        patched_flat[copies[i].slot] = read_cpu_word(copy_addrs[i]);
+    }
+    return {};
+}
+
 void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
-	GpuPipeline::DrainForFront(); // a readback waits for what queued record jobs write
+	GpuPipeline::DrainForFront(GpuPipeline::DrainCause::Other, 19u); // a readback waits for what queued record jobs write
 	vaddr = Kernel::AddressFold::Fold(vaddr); // guest -> host (kernel/addressFold.h)
 	if (!GuestGpu::IsGpuThread() && CommandScheduler::InDeferredOperation()) {
 		EXIT("unsupported buffer readback from an asynchronous GPU completion, "
@@ -2658,35 +4120,12 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 		     vaddr, size);
 	}
 	// Independent opt-in: allow the faulting CPU writer to wait outside PM4 too.
-	// This is only a scheduling hint. The final synchronous callback below still
-	// finds the current owner, downloads every dirty byte, and claims the page
-	// for the CPU. Never grant write access during preflight.
+	// When PrepareGuestRead returns writer==0 (already complete), coalesce preserve() into the
+	// same SendCommandSync callback to avoid a second Front<->Back drain round-trip.
 	static const bool guest_write_wait = [] {
 		const char* value = std::getenv("KYTY_DS_GUEST_WRITE_WAIT");
 		return value && value[0] == '1' && value[1] == '\0';
 	}();
-	if (!GuestGpu::IsGpuThread() &&
-	    (is_write ? guest_write_wait && m_targeted_readback :
-	                g_guest_read_wait.load(std::memory_order_relaxed))) {
-		// A newer writer in between is checked again. Bound the speculative
-		// waits and keep the original download as the authoritative fallback.
-		auto& gpu = m_scheduler.Context().GetGpu();
-		for (int round = 0; round < 3; ++round) {
-			uint64_t writer = 0;
-			gpu.SendCommandSync([this, vaddr, size, is_write, &writer] {
-				if (is_write) {
-					if (GpuPipeline::Enabled() || GpuPipeline::BackIfCreated() != nullptr ||
-					    !IsRegionRegistered(vaddr, size)) return;
-					StampPendingWrites();
-				}
-				writer = PrepareGuestRead(vaddr, size);
-			});
-			if (writer == 0) {
-				break;
-			}
-			m_scheduler.GetMasterSemaphore().Wait(writer);
-		}
-	}
 	uint32_t reader = Common::PerfStats::kReaderOther;
 	if (!GuestGpu::IsGpuThread()) {
 		reader = is_write ? Common::PerfStats::kReaderGuestWrite : Common::PerfStats::kReaderGuestRead;
@@ -2721,10 +4160,16 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
     uint64_t handoff=0;
     auto preserve=[this,vaddr,size,is_write,reader,site,witness,&handoff_allowed,&handoff] {
 		const Common::PerfStats::ScopedWaitSite wait_site(site);
+		if (m_stream_overlays.active != 0u) {
+			FlushStreamOverlays(vaddr, size, is_write);
+		}
+		if (!is_write && !m_memory_tracker.IsRegionGpuModified(vaddr, size)) {
+			return;
+		}
 		if (is_write && !IsRegionRegistered(vaddr, size)) {
 			return;
 		}
-        if(handoff_allowed && !GpuPipeline::Enabled() && GpuPipeline::BackIfCreated()==nullptr &&
+        if(handoff_allowed && DsSerialOwner() &&
            m_scheduler.Active() && !m_scheduler.Current().IsInvalid()) {
             StampPendingWrites();
             uint32_t count=0;uint64_t begin=0,length=0,writer=0;
@@ -2746,7 +4191,11 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
         if(is_write && m_color_metadata_fills.active)m_color_metadata_fills.Invalidate(vaddr,size);
 		if(is_write && m_sampler_witness.active)InvalidateHotSamplerWitness(vaddr,size,"cpu_write");
         if(is_write && m_native_input_proofs.Active())m_native_input_proofs.InvalidateWords(vaddr,size);
-        if(is_write && m_exact_producer_reads.Active())m_exact_producer_reads.Invalidate(vaddr,size);
+        if (is_write && (m_exact_producer_reads.Active() || m_large_copies.Active())) {
+            const std::unique_lock lock(m_gpu_modified_mutex);
+            if(m_exact_producer_reads.Active())m_exact_producer_reads.Invalidate(vaddr,size);
+            if(m_large_copies.Active())m_large_copies.TaintSrc(vaddr,size);
+        }
 		const UfcPerf::ScopedDownloadReader download_reader(reader);
 		m_readback_reader = reader;
 		auto& buffer = m_slot_buffers[FindBuffer(vaddr, size)];
@@ -2829,9 +4278,111 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 			// marked the page CPU-dirty over the GPU's untouched claim.
 			m_memory_tracker.TakeGpuPagesForCpu(vaddr, size);
 		}
+		// Coalesce completed GPU-modified neighbor pages (zero GPU wait!) so sequential guest
+		// reads OR writes over finished GPU buffers take 1 SendCommandSync + DrainForFront instead
+		// of dozens. For read faults (is_write == false), also coalesce adjacent completed 16 KiB
+		// readback buffers in the surrounding 512 KiB window (capped at 32 pages per fault).
+		if (size == 1u &&
+		    (reader == Common::PerfStats::kReaderGuestWrite ||
+		     reader == Common::PerfStats::kReaderGuestRead) &&
+		    !m_scheduler.HasOutstandingPriorityOperations()) {
+			constexpr uint64_t kWriteCoalesceWin = 262144u;
+			constexpr uint64_t kReadCoalesceWin  = 524288u;
+			constexpr uint32_t kMaxReadCoalesce  = 32u;
+			const uint64_t     fault_page        = Common::AlignDown(vaddr, CACHING_PAGESIZE);
+			const uint64_t     win_size          = is_write ? kWriteCoalesceWin : kReadCoalesceWin;
+			uint64_t           win_begin         = Common::AlignDown(vaddr, win_size);
+			uint64_t           win_end           = win_begin + win_size;
+			if (is_write) {
+				win_begin = std::max(win_begin, Common::AlignUp(buffer.CpuAddress(), CACHING_PAGESIZE));
+				win_end   = std::min(win_end, Common::AlignDown(buffer.CpuAddress() + buffer.Size(), CACHING_PAGESIZE));
+			}
+			m_scheduler.GetMasterSemaphore().Refresh();
+			const uint64_t known_tick = m_scheduler.GetMasterSemaphore().KnownGpuTick();
+			uint32_t       coalesced  = 0;
+			if (win_end > win_begin &&
+			    (!is_write || Libs::LibKernel::Memory::IsMappedRange(win_begin, win_end - win_begin))) {
+				for (uint64_t p = win_begin; p < win_end; p += CACHING_PAGESIZE) {
+					if (!is_write && coalesced >= kMaxReadCoalesce) break;
+					if (p == fault_page) continue;
+					if (!m_memory_tracker.IsRegionGpuModified(p, CACHING_PAGESIZE)) continue;
+					Buffer* nb = &buffer;
+					if (!is_write && !buffer.IsInBounds(p, CACHING_PAGESIZE)) {
+						const auto* owner = m_page_table.Find(p >> PageTable::kPageBits);
+						if (!owner || !*owner || IsBufferInvalid(*owner)) continue;
+						nb = &m_slot_buffers[*owner];
+						if (!nb->IsInBounds(p, CACHING_PAGESIZE)) continue;
+						if (!Libs::LibKernel::Memory::IsMappedRange(p, CACHING_PAGESIZE)) continue;
+					}
+					if (m_stream_overlays.MayOverlap(p, CACHING_PAGESIZE)) continue;
+					if (m_has_pending_publications.load(std::memory_order_acquire) &&
+					    HasPendingBackingPublication(p, CACHING_PAGESIZE)) continue;
+					const uint64_t w = WriterTick(p, p + CACHING_PAGESIZE);
+					if (w > known_tick) continue;
+					if (is_write) {
+						if (m_color_metadata_fills.active) m_color_metadata_fills.Invalidate(p, CACHING_PAGESIZE);
+						if (m_sampler_witness.active) InvalidateHotSamplerWitness(p, CACHING_PAGESIZE, "cpu_write");
+						if (m_native_input_proofs.Active()) m_native_input_proofs.InvalidateWords(p, CACHING_PAGESIZE);
+						if (m_exact_producer_reads.Active() || m_large_copies.Active()) {
+							const std::unique_lock lock(m_gpu_modified_mutex);
+							if (m_exact_producer_reads.Active()) m_exact_producer_reads.Invalidate(p, CACHING_PAGESIZE);
+							if (m_large_copies.Active()) m_large_copies.TaintSrc(p, CACHING_PAGESIZE);
+						}
+					}
+					const bool dl = DownloadBufferMemory<false>(*nb, p, CACHING_PAGESIZE, witness);
+					if (is_write) {
+						m_memory_tracker.TakeGpuPagesForCpu(p, CACHING_PAGESIZE);
+						++coalesced;
+					} else if (dl) {
+						m_memory_tracker.UnmarkRegionAsGpuModified(p, CACHING_PAGESIZE);
+						++coalesced;
+					}
+				}
+			}
+		}
 	};
+    if (!GuestGpu::IsGpuThread()) {
+        // If another thread or read-coalescing already downloaded and unprotected this page
+        // while we were entering the fault handler, skip SendCommandSync + DrainForFront entirely!
+        if (!is_write && !m_memory_tracker.IsRegionGpuModified(vaddr, size) &&
+            !m_stream_overlays.MayOverlapDirty(vaddr, size)) {
+            return;
+        }
+        if (is_write) GpuPipeline::g_sync_src_write.fetch_add(1u, std::memory_order_relaxed);
+        else GpuPipeline::g_sync_src_read.fetch_add(1u, std::memory_order_relaxed);
+    }
     auto& gpu=m_scheduler.Context().GetGpu();
-    gpu.SendCommandSync([&]{preserve();});
+    bool preserved = false;
+    if (!GuestGpu::IsGpuThread() &&
+        (is_write ? guest_write_wait && m_targeted_readback :
+                    g_guest_read_wait.load(std::memory_order_relaxed))) {
+        for (int round = 0; round < 3; ++round) {
+            uint64_t writer = 0;
+            gpu.SendCommandSync([this, vaddr, size, is_write, &writer, &preserve, &preserved] {
+                if (is_write) {
+                    GpuPipeline::DrainForFront(GpuPipeline::DrainCause::Other, 20u);
+                    if (!IsRegionRegistered(vaddr, size)) {
+                        preserve();
+                        preserved = true;
+                        return;
+                    }
+                    StampPendingWrites();
+                }
+                writer = PrepareGuestRead(vaddr, size);
+                if (writer == 0) {
+                    preserve();
+                    preserved = true;
+                }
+            });
+            if (preserved) {
+                break;
+            }
+            m_scheduler.GetMasterSemaphore().Wait(writer);
+        }
+    }
+    if (!preserved) {
+        gpu.SendCommandSync([&]{preserve();});
+    }
     if(handoff) {
         const auto tick=handoff;
         const auto start=std::chrono::steady_clock::now();
@@ -2848,6 +4399,26 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
         // If another producer intervened, the existing synchronous path wins.
         gpu.SendCommandSync([&]{preserve();});
     }
+}
+
+void BufferCache::PrepareCpuWriteOnBack(uint64_t folded, uint64_t size) {
+    if (!m_memory_tracker.IsRegionGpuModified(folded, size)) return;
+    if (m_stream_overlays.HasActive()) {
+        FlushStreamOverlays(folded, size, true);
+    }
+    if (!IsRegionRegistered(folded, size)) return;
+    if (m_color_metadata_fills.active) m_color_metadata_fills.Invalidate(folded, size);
+    if (m_sampler_witness.active) InvalidateHotSamplerWitness(folded, size, "eop_back");
+    if (m_native_input_proofs.Active()) m_native_input_proofs.InvalidateWords(folded, size);
+    if (m_exact_producer_reads.Active() || m_large_copies.Active()) {
+        const std::unique_lock lock(m_gpu_modified_mutex);
+        if (m_exact_producer_reads.Active()) m_exact_producer_reads.Invalidate(folded, size);
+        if (m_large_copies.Active()) m_large_copies.TaintSrc(folded, size);
+    }
+    auto& buffer = m_slot_buffers[FindBuffer(folded, size)];
+    GuestWriteFaultWitness witness {};
+    (void)DownloadBufferMemory<false>(buffer, folded, size, witness);
+    m_memory_tracker.TakeGpuPagesForCpu(folded, size);
 }
 
 // Port of the PC renderer's DMA-prefault path (GT7 light-probe fix).
@@ -2878,6 +4449,9 @@ uint32_t BufferCache::MakeResident(uint64_t vaddr, uint64_t size) {
 Buffer* BufferCache::PeekVertexProducerBuffer(uint64_t address,uint64_t size){
     address=Kernel::AddressFold::Fold(address);
     if(!GuestRange{address,size}.Valid())return nullptr;
+    if (m_stream_overlays.HasDirty() && m_scheduler.Recording()) {
+        FlushStreamOverlays(address, size, false);
+    }
     const auto* owner=m_page_table.Find(address >> PageTable::kPageBits);
     if(!owner||!*owner)return nullptr;
     auto& b=m_slot_buffers[*owner];
@@ -3097,6 +4671,10 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 	                     overlap.end - overlap.begin);
 	for (auto it = overlap.first; it != overlap.last;) {
 		const auto old_id = (it++)->second;
+		if (!m_flushing_overlays && m_stream_overlays.HasDirty()) {
+			const auto& old = m_slot_buffers[old_id];
+			FlushStreamOverlays(old.CpuAddress(), old.Size(), false);
+		}
 		JoinOverlap(id, old_id, !overlap.has_stream_leap);
 	}
 	Register(id);
@@ -3105,6 +4683,10 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 
 bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written,
                                     bool is_texel_buffer) {
+    if (!m_flushing_overlays && m_stream_overlays.active != 0u &&
+        (is_written || m_stream_overlays.HasDirty())) {
+        FlushStreamOverlays(vaddr, size, is_written);
+    }
     const auto limit = Common::AlignDown(std::min<uint64_t>(
         BufferUploadPolicy::MaxWindowBytes, m_staging_buffer.Size() / 2u), TRACKER_PAGE_SIZE);
     EXIT_IF(limit == 0);
@@ -3120,7 +4702,8 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
         const auto window_size = BufferUploadPolicy::WindowSize(
             upload_address, remaining, limit, TRACKER_PAGE_SIZE);
         EXIT_IF(window_size == 0);
-        std::vector<vk::BufferCopy> copies;
+        m_sync_copies.clear();
+        auto&                       copies     = m_sync_copies;
         uint64_t                    total_size = 0;
         vk::Buffer                  source;
         m_memory_tracker.ForEachUploadRange(
@@ -3129,7 +4712,11 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
                 copies.emplace_back(total_size, buffer.Offset(address), bytes);
                 total_size += bytes;
             },
-            [&]() noexcept { source = UploadCopies(buffer, copies, total_size); });
+            [&]() noexcept {
+                if (!copies.empty()) {
+                    source = UploadCopies(buffer, copies, total_size);
+                }
+            });
         if (source) {
             auto& command = m_scheduler.Current();
             command.EndRendering(PassEnd::Buffer);
@@ -3224,7 +4811,57 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		EXIT("BufferCache: buffer request requires a recording command buffer\n");
 	}
 
-	if (!is_written && size <= CACHING_PAGESIZE &&
+	if (!is_written) {
+		if (m_stream_overlays.MayOverlapDirty(vaddr, size)) {
+			Buffer*  ov_buf    = nullptr;
+			uint64_t ov_off    = 0;
+			bool     ov_clean  = false;
+			bool     partial_dirty = false;
+			{
+				const std::shared_lock lock(m_gpu_modified_mutex);
+				if (m_stream_overlays.dirty_count != 0u) {
+					const uint16_t h = m_stream_overlays.dirty_hash[StreamOverlayTable::HashDirty(vaddr)];
+					if (h != 0u) {
+						const auto& ov = m_stream_overlays.entries[h - 1u];
+						if (ov.dst_addr == vaddr && size <= ov.dst_bytes && ov.stream_buf != nullptr) {
+							ov_buf   = ov.stream_buf;
+							ov_off   = ov.stream_offset;
+							ov_clean = ov.clean_page;
+						}
+					}
+					if (ov_buf == nullptr) {
+						const uint64_t req_end = vaddr + size;
+						for (uint32_t di = 0; di < m_stream_overlays.dirty_count; ++di) {
+							const auto& ov = m_stream_overlays.entries[m_stream_overlays.dirty_slots[di]];
+							if (vaddr >= ov.dst_addr && size <= ov.dst_bytes &&
+							    vaddr - ov.dst_addr <= ov.dst_bytes - size) {
+								if (ov.stream_buf != nullptr) {
+									ov_buf   = ov.stream_buf;
+									ov_off   = ov.stream_offset + (vaddr - ov.dst_addr);
+									ov_clean = ov.clean_page;
+								}
+								break;
+							}
+							if (vaddr < ov.dst_addr + ov.dst_bytes && ov.dst_addr < req_end) {
+								partial_dirty = true;
+							}
+						}
+					}
+				}
+			}
+			if (ov_buf != nullptr && (!ov_clean || !IsRegionCpuModified(vaddr, size))) {
+				return {ov_buf, ov_off};
+			}
+			if (partial_dirty) {
+				FlushStreamOverlays(vaddr, size, false);
+			}
+		}
+	} else if (m_stream_overlays.MayOverlap(vaddr, size)) {
+		FlushStreamOverlays(vaddr, size, true);
+	}
+
+	const uint64_t stream_limit = command.IsRendering() ? uint64_t {65536u} : CACHING_PAGESIZE;
+	if (!is_written && size <= stream_limit &&
 	    !m_memory_tracker.IsRegionGpuModified(vaddr, size) &&
 	    m_memory_tracker.IsRegionCpuModified(vaddr, size)) {
 		const auto alignment = std::max<uint64_t>(
@@ -3241,28 +4878,34 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 			m_stream_history.clear();
 		}
 		m_stream_promote_prev = promote;
-		if (promote > 0) {
-			// KYTY_STREAM_PROMOTE: a range whose bytes came out the same `promote` times in a row
-			// takes the cached-buffer path below once, which uploads it and clears its CPU-modified
-			// pages (write-protected again), so later draws bind the cached copy instead of streaming
-			// it again. A CPU write faults the page back to CPU-modified and streaming resumes.
-			thread_local std::vector<uint8_t> scratch;
-			scratch.resize(size);
-			if (!LibKernel::Memory::CopySparseMemory(vaddr, scratch.data(), size)) {
-				EXIT("BufferCache: failed to read sparse guest buffer memory\n");
+		if (promote > 0 && size <= CACHING_PAGESIZE) {
+			// Single-copy promotion path: copy directly into the host-cached stream buffer
+			// and hash in-place instead of copying through a thread-local scratch buffer.
+			const bool host_cached_stream = &stream == m_stream_buffer_cached.get();
+			auto [mapped, offset] = host_cached_stream ? stream.Map(size, alignment, false)
+			                                           : std::pair<uint8_t*, uint64_t> {nullptr, 0};
+			uint8_t* hash_ptr = mapped;
+			struct StreamPromoteScratchTag {};
+			auto& scratch = Common::FastTls::Slot<std::vector<uint8_t>, StreamPromoteScratchTag>::Get();
+			if (mapped != nullptr) {
+				if (!LibKernel::Memory::CopySparseMemory(vaddr, mapped, size)) {
+					EXIT("BufferCache: failed to read sparse guest buffer memory\n");
+				}
+			} else {
+				scratch.resize(size);
+				if (!LibKernel::Memory::CopySparseMemory(vaddr, scratch.data(), size)) {
+					EXIT("BufferCache: failed to read sparse guest buffer memory\n");
+				}
+				hash_ptr = scratch.data();
 			}
-			const uint64_t hash = XXH3_64bits(scratch.data(), static_cast<size_t>(size));
+			const uint64_t hash = XXH3_64bits(hash_ptr, static_cast<size_t>(size));
 			if (m_stream_history.size() > kStreamHistoryMax) {
 				m_stream_history.clear();
 			}
 			auto& history     = m_stream_history[vaddr ^ (size << 48u)];
 			history.unchanged = history.hash == hash ? history.unchanged + 1 : 0;
 			history.hash      = hash;
-			// stream_backoff (KYTY_STREAM_BACKOFF, default on): a range promoted before (its pages were written again since)
-			// needs twice as many unchanged copies per earlier promotion, up to 64x, so ranges that
-			// share pages with data the CPU rewrites every frame stop faulting each frame.
 			static const int64_t backoff_env = [] {
-				// KYTY_STREAM_BACKOFF=0 opts out; on by default with KYTY_STREAM_PROMOTE.
 				const char* value = std::getenv("KYTY_STREAM_BACKOFF");
 				return static_cast<int64_t>(value != nullptr && std::strcmp(value, "0") == 0 ? 0 : 1);
 			}();
@@ -3275,10 +4918,19 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 					m_stream_promoted.emplace_back(vaddr, size);
 				}
 				UploadStats::NotePromotion();
+			} else if (mapped != nullptr) {
+				stream.Commit();
+				if (stats) {
+					UploadStats::NoteStream(vaddr, size, mapped,
+					                        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+					                                                  std::chrono::steady_clock::now() - start)
+					                                                  .count()));
+				}
+				return {&stream, offset};
 			} else {
-				auto [mapped, offset] = stream.Map(size, alignment, false);
-				if (mapped != nullptr) {
-					std::memcpy(mapped, scratch.data(), static_cast<size_t>(size));
+				auto [wc_mapped, wc_offset] = stream.Map(size, alignment, false);
+				if (wc_mapped != nullptr) {
+					std::memcpy(wc_mapped, scratch.data(), static_cast<size_t>(size));
 					stream.Commit();
 					if (stats) {
 						UploadStats::NoteStream(vaddr, size, scratch.data(),
@@ -3286,7 +4938,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 						                                                  std::chrono::steady_clock::now() - start)
 						                                                  .count()));
 					}
-					return {&stream, offset};
+					return {&stream, wc_offset};
 				}
 			}
 		} else {
@@ -3301,7 +4953,8 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 					                    std::chrono::steady_clock::now() - start)
 					                    .count();
 					// Hash a cached copy, not the write-combined stream memory.
-					thread_local std::vector<uint8_t> scratch;
+					struct StreamStatsScratchTag {};
+					auto& scratch = Common::FastTls::Slot<std::vector<uint8_t>, StreamStatsScratchTag>::Get();
 					scratch.resize(size);
 					if (LibKernel::Memory::CopySparseMemory(vaddr, scratch.data(), size)) {
 						UploadStats::NoteStream(vaddr, size, scratch.data(), static_cast<uint64_t>(ns));
@@ -3341,6 +4994,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, u
 	vaddr = Kernel::AddressFold::Fold(vaddr); // guest -> host (kernel/addressFold.h)
 	if (!GuestRange {vaddr, size}.Valid()) {
 		EXIT("BufferCache: invalid image source\n");
+	}
+	if (m_stream_overlays.HasDirty()) {
+		FlushStreamOverlays(vaddr, size, false);
 	}
 	const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
 	if (owner != nullptr && *owner) {
@@ -3384,6 +5040,9 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 	}
 	if (vaddr == 0) {
 		EXIT("BufferCache: invalid fill memory address\n");
+	}
+	if (m_stream_overlays.active != 0u) {
+		FlushStreamOverlays(vaddr, size, true);
 	}
 	const bool ds_capture=DemonsIndirectWitness::Matches(vaddr,size);
 	if(ds_capture){
@@ -3442,6 +5101,10 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 		EXIT("BufferCache: invalid copy range, src=0x%016" PRIx64 " dst=0x%016" PRIx64
 		     " size=0x%016" PRIx64 " src_gds=%d dst_gds=%d\n",
 		     src_vaddr, dst_vaddr, size, static_cast<int>(src_gds), static_cast<int>(dst_gds));
+	}
+	if (m_stream_overlays.active != 0u) {
+		if (src_memory) FlushStreamOverlays(Kernel::AddressFold::Fold(src_vaddr), size, false);
+		if (dst_memory) FlushStreamOverlays(Kernel::AddressFold::Fold(dst_vaddr), size, true);
 	}
     if (dst_memory && m_color_metadata_fills.active)
         m_color_metadata_fills.Invalidate(Kernel::AddressFold::Fold(dst_vaddr),size);
@@ -3558,8 +5221,9 @@ bool BufferCache::HasGpuDirtyBytes(uint64_t vaddr, uint64_t size) {
 	}
 	// Writers publish a unique epoch on every expansion under their exclusive lock.
 	struct Gap { uint64_t begin = 0, end = 0, epoch = 0; };
-	thread_local Gap gaps[64] {};
-	auto& gap = gaps[((vaddr >> 16u) ^ (vaddr >> 30u)) & 63u];
+	struct DirtyGapCacheTag {};
+	auto& gaps = Common::FastTls::Slot<std::array<Gap, 256>, DirtyGapCacheTag>::Get();
+	auto& gap  = gaps[((vaddr >> 16u) ^ (vaddr >> 28u)) & 255u];
 	// A frame adds dirty bytes thousands of times, and each addition used to empty the whole cache.
 	// A request inside one 64 KiB region follows that region's epoch instead: additions that do
 	// not touch the region leave its proof valid. The cached gap is cut to the region, because
@@ -3572,9 +5236,22 @@ bool BufferCache::HasGpuDirtyBytes(uint64_t vaddr, uint64_t size) {
 	};
 	if (gap.epoch == current() && gap.begin <= vaddr && vaddr + size <= gap.end)
 		return false;
+	// Positive (dirty) hit cache: TryGetCleanGap returns the full overlapping dirty interval
+	// [begin, end) on failure. Every byte in [begin, end) stays dirty until Subtract() bumps
+	// m_dirty_subtract_epoch, so any query intersecting [begin, end) hits lock-free in O(1).
+	struct DirtyHit { uint64_t begin = 0, end = 0, epoch = 0; const BufferCache* owner = nullptr; };
+	struct DirtyHitCacheTag {};
+	auto& hits = Common::FastTls::Slot<std::array<DirtyHit, 64>, DirtyHitCacheTag>::Get();
+	auto& hit  = hits[((vaddr >> 16u) ^ (vaddr >> 28u)) & 63u];
+	const uint64_t sub_epoch = m_dirty_subtract_epoch.load(std::memory_order_acquire);
+	if (hit.owner == this && hit.epoch == sub_epoch && hit.begin < vaddr + size && vaddr < hit.end)
+		return true;
 	const std::shared_lock lock(m_gpu_modified_mutex);
 	uint64_t begin = 0, end = 0;
-	if (!m_gpu_modified_ranges.TryGetCleanGap(vaddr, size, begin, end)) return true;
+	if (!m_gpu_modified_ranges.TryGetCleanGap(vaddr, size, begin, end)) {
+		hit = {begin, end, m_dirty_subtract_epoch.load(std::memory_order_relaxed), this};
+		return true;
+	}
 	if (local) {
 		begin = std::max(begin, region);
 		end   = std::min(end, region + kRegion);
@@ -4102,6 +5779,9 @@ void BufferCache::PollRtHalfCheck() {
 }
 
 void BufferCache::PrepareBdaWrites() {
+    if (m_stream_overlays.active != 0u) {
+        FlushStreamOverlays(0, 0, true);
+    }
     // No read-only view is usable while the BDA write set is unknown.
     m_exact_mirror_bda_open=true;
     m_color_metadata_fills.Invalidate(0,0);
@@ -4153,6 +5833,9 @@ void BufferCache::ProcessFaultBuffer() {
 }
 
 void BufferCache::SynchronizeBda(const RangeSet& mapped) {
+	if (!m_memory_tracker.HasBdaSyncPending()) {
+		return;
+	}
 	// Take before walking: writes queued during synchronization remain pending.
 	const auto pending = m_memory_tracker.TakeBdaSync();
 	pending.ForEach([&](uint64_t begin, uint64_t end) {

@@ -12,6 +12,7 @@
 #include "graphics/guest_gpu/command_processor/demons038Policy.h"
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
 #include "graphics/guest_gpu/pm4.h"
+#include "graphics/host_gpu/renderer/gpuPipeline.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/ufcPerf.h"
@@ -95,10 +96,15 @@ bool CommandProcessor::TryDrawIndirectOnGpu(uint32_t data_offset, uint32_t max_c
 		return false;
 	}
 	auto& executor = m_renderer.GetRenderExecutor();
-	if (Config::GpuIndirectPredictsEmpty() && executor.IndirectDrawLikelyEmpty(args.args_addr)) {
-        if(UfcPerf::AstroEnabled())LogUnsupportedPacket("predicted empty",args,m_submit_id,GetScheduler().CurrentTick());
-		Common::PerfStats::Count(Common::PerfStats::Counter::IndirectDrawsCpuEmpty);
-		return false;
+	if (Config::GpuIndirectPredictsEmpty()) {
+		if (m_pipe_on) {
+			GpuPipeline::DrainForFront(GpuPipeline::DrainCause::InlineDraw);
+		}
+		if (executor.IndirectDrawLikelyEmpty(args.args_addr)) {
+			if(UfcPerf::AstroEnabled())LogUnsupportedPacket("predicted empty",args,m_submit_id,GetScheduler().CurrentTick());
+			Common::PerfStats::Count(Common::PerfStats::Counter::IndirectDrawsCpuEmpty);
+			return false;
+		}
 	}
 	if (indexed) {
 		args.index_type_and_size = m_index_type_and_size;
@@ -115,6 +121,16 @@ bool CommandProcessor::TryDrawIndirectOnGpu(uint32_t data_offset, uint32_t max_c
 			    Demons038::InitialOffset(location,registers.instance_offset,ds_instance_value));
 		}
 	}
+	if (m_pipe_on && !ds_split_child) {
+		if (TryQueueIndirectDrawOnGpu(args)) {
+			m_pending_instances = {.records    = args.args_addr,
+			                       .stride     = stride_in_bytes,
+			                       .max_count  = max_count,
+			                       .count_addr = count_addr};
+			return true;
+		}
+		GpuPipeline::DrainForFront(GpuPipeline::DrainCause::InlineDraw);
+	}
 	if (!executor.DrawIndirect(m_submit_id, CurrentBuffer(), args)) {
 		return false;
 	}
@@ -127,6 +143,9 @@ bool CommandProcessor::TryDrawIndirectOnGpu(uint32_t data_offset, uint32_t max_c
 
 uint32_t CommandProcessor::NumInstances() {
 	if (m_pending_instances.records != 0) {
+		if (m_pipe_on) {
+			GpuPipeline::DrainForFront(GpuPipeline::DrainCause::Other, 17u);
+		}
 		const auto pending  = m_pending_instances;
 		m_pending_instances = {};
         if(UfcPerf::AstroEnabled()) {

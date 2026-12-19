@@ -143,6 +143,27 @@ void main() {
         EmitDispatchClamp();
         return;
     }
+    if (params.mode == 6u) {
+        // Demon's Souls 4-tile-packed adaptive HalfRateTiles prep:
+        // params.source = guest VkDispatchIndirectCommand {orig_x, orig_y, orig_z}
+        // params.destination = retrace buffer base BDA
+        // params.stride_words = word offset for Pass-1 packed indirect args
+        GuestWords src = GuestWords(params.source);
+        HostWords  dst = HostWords(params.destination);
+        const uint orig_x = src.words[0];
+        const uint orig_y = src.words[1];
+        const uint orig_z = src.words[2];
+        dst.words[0] = 0u;
+        dst.words[1] = 1u;
+        dst.words[2] = 1u;
+        dst.words[3] = orig_x;
+        const uint pack_word = params.stride_words;
+        dst.words[pack_word + 0u] = (orig_x + 3u) >> 2u;
+        dst.words[pack_word + 1u] = orig_y;
+        dst.words[pack_word + 2u] = orig_z;
+        dst.words[pack_word + 3u] = 0u;
+        return;
+    }
     if (params.mode == 3u || params.mode == 4u) {
         GuestWords live = GuestWords(params.source);
         // The host proved either this exact V# or the null descriptor.

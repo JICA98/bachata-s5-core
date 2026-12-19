@@ -144,6 +144,8 @@ struct DispatchReadEvidence {
     std::array<uint32_t, 4> published_descriptor{};
     std::array<uint32_t, 4> source_descriptor{};
 };
+inline std::atomic<bool> g_dispatch_read_any {false};
+inline std::atomic<bool> g_dispatch_operands_active {false};
 inline thread_local Reader dispatch_binding;
 inline thread_local DispatchReadEvidence dispatch_read;
 inline thread_local unsigned dispatch_read_reports = 0;
@@ -159,6 +161,7 @@ inline thread_local std::array<DispatchOperand, 64> dispatch_operands;
 inline thread_local size_t dispatch_operand_count = 0;
 inline thread_local bool dispatch_operands_complete = false;
 inline void NoteDispatchOperand(uint64_t address, std::span<const uint32_t> words, bool ok) {
+    if (__builtin_expect(!g_dispatch_operands_active.load(std::memory_order_relaxed), 1)) return;
     if (dispatch_user_data.empty() || !dispatch_operands_complete) return;
     if (words.empty() || words.size() > DispatchOperand{}.words.size() ||
         dispatch_operand_count == dispatch_operands.size()) {
@@ -177,6 +180,7 @@ inline bool BeginDispatchRead(uint64_t shader, uint32_t opcode, uint64_t address
         shader != DispatchReadShader || dispatch_read_pending ||
         dispatch_read_reports >= DispatchReadBudget)
         return false;
+    g_dispatch_read_any.store(true, std::memory_order_relaxed);
     dispatch_read = {};
     dispatch_read_pending = true;
     return true;
@@ -184,17 +188,20 @@ inline bool BeginDispatchRead(uint64_t shader, uint32_t opcode, uint64_t address
 inline void NoteDispatchRead(uint64_t address, uint64_t bytes, uint64_t writer, uint64_t reader,
                              bool covered, bool reference_available = false, uint32_t reference = 0,
                              bool descriptor_covered = false) {
+    if (__builtin_expect(!g_dispatch_read_any.load(std::memory_order_relaxed), 1)) return;
     if (!dispatch_read_pending || address != DispatchReadAddress || bytes != 4) return;
     dispatch_read = {dispatch_binding, writer, reader, 0, covered, reference_available, reference,
                      descriptor_covered};
 }
 inline void CompleteDispatchDownload(uint64_t address, uint64_t bytes, uint64_t elapsed_ns) {
+    if (__builtin_expect(!g_dispatch_read_any.load(std::memory_order_relaxed), 1)) return;
     if (dispatch_read_pending && address == DispatchReadAddress && bytes == 4 &&
         dispatch_read.reader_tick != 0)
         dispatch_read.elapsed_ns = elapsed_ns;
 }
 // Observe bytes the existing readback publishes from its own mapped copy.
 inline void NoteDispatchPublication(uint64_t begin, const void* data, uint64_t bytes) {
+    if (__builtin_expect(!g_dispatch_read_any.load(std::memory_order_relaxed), 1)) return;
     auto& read = dispatch_read;
     if (!dispatch_read_pending || !read.descriptor_covered || !data || begin > DispatchReadAddress ||
         bytes < DispatchDescriptorBytes || DispatchReadAddress - begin > bytes - DispatchDescriptorBytes) return;

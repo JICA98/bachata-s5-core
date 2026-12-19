@@ -9,6 +9,7 @@
 #include "graphics/shader/recompiler/ir/passes/ExactObservedUserData.h"
 #include "graphics/shader/recompiler/ir/passes/SrtCleanReplay.h"
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -38,6 +39,7 @@ public:
 		uint64_t rebase_fail = 0; // hits that could not be rebased: walked
 		uint64_t admission_skips = 0, cooldown_skips = 0, cooldown_hits = 0;
 		uint64_t retained = 0; // exact hits that reused the already installed outputs
+		uint64_t stale_refused = 0, stale_diff = 0, stale_bktfull = 0;
 	};
 
 	enum class Output { Copy, Retain };
@@ -45,7 +47,15 @@ public:
 	// between calls. InvalidateOutput() before replacing or editing either output.
 	bool Materialize(const ResourcePlan& plan, const SrtRuntime& runtime, ResourceSnapshot& snapshot,
 	                 ResourceSpecialization& specialization, Output output = Output::Copy);
-	void InvalidateOutput() { m_retained_slot = NoSlot; }
+	void InvalidateOutput() {
+		m_retained_slot = NoSlot;
+		m_last_shared.reset();
+		m_last_retained_spec = false;
+	}
+	[[nodiscard]] const std::shared_ptr<const ResourceSnapshot>& LastSharedSnapshot() const noexcept {
+		return m_last_shared;
+	}
+	[[nodiscard]] bool LastRetainedSpecUnchanged() const noexcept { return m_last_retained_spec; }
 
 	// UFC6: cache only materializations with a complete, empty external-read log.
 	// Public for the direct-vs-cached regression oracle.
@@ -88,14 +98,23 @@ private:
 		SrtReadLog             log;
 		CleanSrtReplayPlan     clean_replay;
 		uint64_t root_base = 0;
+		uint64_t root_template_hash = 0;
+		std::vector<uint32_t> root_template_key;
+		bool     in_root_templates = false;
 		ExactObservedUserData observed_key;
 		ResourceSnapshot       snapshot;
+		std::shared_ptr<const ResourceSnapshot> shared_snapshot;
 		ResourceSpecialization specialization;
 		bool                   referenced = false; // hit since the clock hand last passed
 		uint8_t                clean_retry = 0; // per key, after an actual clean-reader refusal
 		uint8_t                clean_refusals = 0;
 		std::vector<DescriptorValue> value_raw;    // raw values of the value sources
 		std::vector<uint8_t>         value_active; // active sources of the walk (empty = all)
+	};
+	struct HashBucket {
+		static constexpr uint8_t Ways = 4;
+		std::array<uint32_t, Ways> slots {NoSlot, NoSlot, NoSlot, NoSlot};
+		uint8_t count = 0;
 	};
 	enum class RebaseResult { Same, Patched, Failed };
 	RebaseResult Rebase(const ResourcePlan& plan, const SrtRuntime& runtime, const Entry& entry,
@@ -106,16 +125,26 @@ private:
 	void   TraceMiss() const;
 	void   TraceContent(const ResourceSnapshot& snapshot);
 	// A free slot: a new one below the limit, else the clock's choice (unindexed first).
-	uint32_t Victim();
-	void     Forget(uint32_t index);
+	uint32_t    Victim();
+	void        Forget(uint32_t index);
+	static void BucketPromote(HashBucket& bucket, uint32_t slot) noexcept;
+	void        BucketInsert(uint64_t hash, uint32_t slot);
+	void        RootTemplateInsert(uint64_t hash, uint32_t slot);
+	void        RootTemplateRemove(uint64_t hash, uint32_t slot);
 
 	// Union of the user-data words the walks of this source read; keys hold these words only.
 	std::vector<uint64_t>  m_user_data_words;
 	std::vector<Entry>     m_entries;
-	// Key hash -> slot. A hash collision between two live keys keeps only the newer one.
-	std::unordered_map<uint64_t, uint32_t> m_index;
+	std::vector<uint32_t>  m_free_slots;
+	// 4-way set-associative key hash -> slots (holds double/quadruple-buffered variants without thrashing).
+	std::unordered_map<uint64_t, HashBucket> m_index;
+	// Secondary 4-way templates keyed by root-masked hash for ExactSrtRootReplay relocation on miss.
+	std::unordered_map<uint64_t, HashBucket> m_root_templates;
+	size_t                 m_live_count = 0;
 	uint32_t               m_hand  = 0;
 	uint32_t               m_retained_slot = NoSlot;
+	std::shared_ptr<const ResourceSnapshot> m_last_shared;
+	bool                   m_last_retained_spec = false;
 	std::vector<uint32_t>  m_key;
 	uint64_t               m_hash  = 0;
 	SrtReadLog             m_log;

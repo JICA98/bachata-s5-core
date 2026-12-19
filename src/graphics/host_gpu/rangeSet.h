@@ -80,13 +80,29 @@ public:
 
 	// One ordered lookup proves the full clean gap around a disjoint request.
 	// The caller can reuse that proof until new dirty bytes are added.
+	// When returning false (dirty overlap), gap_begin..gap_end receives the
+	// overlapping dirty interval so callers can cache positive dirty hits
+	// until the next Subtract().
 	[[nodiscard]] bool TryGetCleanGap(uint64_t address, uint64_t size, uint64_t& gap_begin,
 	                                  uint64_t& gap_end) const {
 		const auto end = End(address, size);
 		const auto it = m_ranges.lower_bound(address);
-		const auto previous_end = it == m_ranges.begin() ? uint64_t {0} : std::prev(it)->second;
-		if (previous_end > address || (it != m_ranges.end() && it->first < end)) return false;
-		gap_begin = previous_end;
+		if (it != m_ranges.begin()) {
+			const auto prev = std::prev(it);
+			if (prev->second > address) {
+				gap_begin = prev->first;
+				gap_end   = prev->second;
+				return false;
+			}
+			gap_begin = prev->second;
+		} else {
+			gap_begin = 0;
+		}
+		if (it != m_ranges.end() && it->first < end) {
+			gap_begin = it->first;
+			gap_end   = it->second;
+			return false;
+		}
 		gap_end = it == m_ranges.end() ? UINT64_MAX : it->first;
 		return true;
 	}

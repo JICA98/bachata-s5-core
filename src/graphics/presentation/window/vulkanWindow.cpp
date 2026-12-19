@@ -554,8 +554,10 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	    supported_features11.shaderDrawParameters == VK_TRUE &&
 	    supported_features2.features.drawIndirectFirstInstance == VK_TRUE;
 	optional.multi_draw_indirect = supported_features2.features.multiDrawIndirect == VK_TRUE;
+	optional.draw_indirect_count = supported_features12.drawIndirectCount == VK_TRUE;
 
 	auto features12 = WindowContext::RequiredVulkan12Features();
+	features12.drawIndirectCount = supported_features12.drawIndirectCount;
 	features12.shaderSharedInt64Atomics = supported_features12.shaderSharedInt64Atomics;
 	// PC parity: enable only when this Vulkan device advertises the core 1.2 feature.
 	// On unsupported Mali/Turnip drivers samplers remain on ordinary weighted filtering.

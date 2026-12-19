@@ -57,17 +57,36 @@ inline void Relax() {
 }
 
 // Spins until `done()` or `micros` elapsed; true if `done()` became true. micros <= 0: one check.
-// The clock is read every 64 polls only (a vDSO call each).
+// On ARM64 reads cntvct_el0 directly (single cycle, no clock_gettime vDSO overhead).
 template <typename Done>
 [[nodiscard]] bool SpinFor(int64_t micros, Done&& done) {
 	if (done()) return true;
 	if (micros <= 0) return false;
+#if defined(__aarch64__)
+	static const uint64_t kFreqMhz = []() noexcept -> uint64_t {
+		uint64_t freq = 0;
+		asm volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+		return freq >= 1'000'000u ? (freq / 1'000'000u) : 19u;
+	}();
+	auto read_cnt = []() noexcept -> uint64_t {
+		uint64_t v = 0;
+		asm volatile("mrs %0, cntvct_el0" : "=r"(v));
+		return v;
+	};
+	const uint64_t deadline = read_cnt() + static_cast<uint64_t>(micros) * kFreqMhz;
+	for (uint32_t i = 1;; i++) {
+		Relax();
+		if (done()) return true;
+		if ((i & 31u) == 0 && read_cnt() >= deadline) return false;
+	}
+#else
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(micros);
 	for (uint32_t i = 1;; i++) {
 		Relax();
 		if (done()) return true;
 		if ((i & 63u) == 0 && std::chrono::steady_clock::now() >= deadline) return false;
 	}
+#endif
 }
 
 // The current spin in microseconds (KYTY_PIPE_SPIN + live pipe_spin). Defined in

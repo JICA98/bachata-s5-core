@@ -766,6 +766,195 @@ void TestCompleteUMinReduction() {
   }
 }
 
+void TestGeneralizedWaveReductions() {
+  struct IntCase {
+    ValueOpcode source_op;
+    ValueOpcode target_op;
+    uint32_t neutral;
+    uint32_t wrong_neutral;
+    const char *name;
+  };
+  const IntCase int_cases[] = {
+      {ValueOpcode::UMin32, ValueOpcode::SubgroupUMinU32, UINT32_MAX, 0u, "UMin32"},
+      {ValueOpcode::UMax32, ValueOpcode::SubgroupUMaxU32, 0u, UINT32_MAX, "UMax32"},
+      {ValueOpcode::SMin32, ValueOpcode::SubgroupSMinU32, 0x7fffffffu, 0u, "SMin32"},
+      {ValueOpcode::SMax32, ValueOpcode::SubgroupSMaxU32, 0x80000000u, 0u, "SMax32"},
+      {ValueOpcode::IAdd32, ValueOpcode::SubgroupIAddU32, 0u, 1u, "IAdd32"},
+      {ValueOpcode::BitwiseOr32, ValueOpcode::SubgroupBitwiseOrU32, 0u, 1u, "BitwiseOr32"},
+      {ValueOpcode::BitwiseAnd32, ValueOpcode::SubgroupBitwiseAndU32, UINT32_MAX, 0u, "BitwiseAnd32"},
+  };
+  for (const auto &tc : int_cases) {
+    for (const bool wrong_neutral : {false, true}) {
+      Fixture fixture;
+      const auto source = fixture.Emit(ValueOpcode::LaneId);
+      const auto mask = fixture.Emit(ValueOpcode::ULessThan32, {source, Value(19u)});
+      const auto negated = fixture.Emit(ValueOpcode::LogicalNot, {mask});
+      const auto enabled = fixture.Emit(ValueOpcode::LogicalOr, {negated, mask});
+      const auto seed = fixture.Emit(ValueOpcode::SelectU32,
+          {mask, source, Value(wrong_neutral ? tc.wrong_neutral : tc.neutral)});
+      auto prefix = fixture.Emit(ValueOpcode::SelectU32, {enabled, seed, source});
+      for (const uint32_t shift : {1u, 2u, 4u, 8u}) {
+        DppMoveFlags flags{.control = 0x110u + shift};
+        const auto move = fixture.Emit(ValueOpcode::DppMoveU32, {prefix, enabled});
+        move.Instruction()->SetFlags(flags);
+        const auto combined = fixture.Emit(tc.source_op, {move, prefix});
+        const auto update = fixture.Emit(ValueOpcode::DppUpdateU32, {combined, prefix, enabled});
+        update.Instruction()->SetFlags(flags);
+        prefix = update;
+      }
+      const auto cross = fixture.Emit(ValueOpcode::Permlane16U32,
+          {prefix, Value(UINT32_MAX), Value(UINT32_MAX), enabled});
+      cross.Instruction()->SetFlags(PermlaneFlags{.x16 = true, .fetch_inactive = false, .bound_control = true});
+      const auto cross_write = fixture.Emit(ValueOpcode::SelectU32, {enabled, cross, source});
+      const auto combined = fixture.Emit(tc.source_op, {prefix, cross_write});
+      const auto final_v = fixture.Emit(ValueOpcode::SelectU32, {enabled, combined, prefix});
+      const auto low = fixture.Emit(ValueOpcode::ReadLane, {final_v, Value(31u)});
+      const auto high = fixture.Emit(ValueOpcode::ReadLane, {final_v, Value(63u)});
+      const auto result = fixture.Emit(tc.source_op, {low, high});
+      const auto use = fixture.Emit(ValueOpcode::ReferenceU32, {result});
+      fixture.BlockAt().terminator.kind = Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::Return;
+      ValidateProgram(fixture.program, true);
+      const auto stats = EliminateReadLane(fixture.program, 64u);
+      if (wrong_neutral) {
+        Check(stats.rewritten_reductions == 0 && use.Instruction()->Arg(0).Resolve() == result,
+              (std::string("wrong neutral matched for ") + tc.name).c_str());
+      } else {
+        Check(stats.rewritten_reductions == 1,
+              (std::string("integer reduction missed ") + tc.name).c_str());
+        const auto *red = use.Instruction()->Arg(0).ResolveInstruction();
+        Check(red != nullptr && red->GetOpcode() == tc.target_op &&
+                  red->Arg(0).Resolve() == seed.Resolve(),
+              (std::string("wrong reduction opcode/seed for ") + tc.name).c_str());
+        ValidateProgram(fixture.program, true);
+      }
+    }
+  }
+
+  struct FloatCase {
+    ValueOpcode source_op;
+    ValueOpcode target_op;
+    uint32_t neutral;
+    const char *name;
+  };
+  const FloatCase float_cases[] = {
+      {ValueOpcode::FPMin32, ValueOpcode::SubgroupFMinF32, 0x7f800000u, "FPMin32"},
+      {ValueOpcode::FPMax32, ValueOpcode::SubgroupFMaxF32, 0xff800000u, "FPMax32"},
+  };
+  for (const auto &tc : float_cases) {
+    for (const int mode : {0 /* masked */, 1 /* literal bitcast-cancelled */, 2 /* wrong neutral */}) {
+      Fixture fixture;
+      const auto lane_id = fixture.Emit(ValueOpcode::LaneId);
+      const auto f_source = fixture.Emit(ValueOpcode::ConvertF32U32, {lane_id});
+      const auto u_source = fixture.Emit(ValueOpcode::BitCastU32F32, {f_source});
+      const auto mask = fixture.Emit(ValueOpcode::ULessThan32, {lane_id, Value(19u)});
+      const auto negated = fixture.Emit(ValueOpcode::LogicalNot, {mask});
+      const auto enabled = mode == 1 ? Value(true) : fixture.Emit(ValueOpcode::LogicalOr, {negated, mask});
+      const auto seed = mode == 1
+          ? u_source
+          : fixture.Emit(ValueOpcode::SelectU32, {mask, u_source, Value(mode == 2 ? 0u : tc.neutral)});
+      auto prefix = mode == 1 ? seed : fixture.Emit(ValueOpcode::SelectU32, {enabled, seed, u_source});
+      for (const uint32_t shift : {1u, 2u, 4u, 8u}) {
+        DppMoveFlags flags{.control = 0x110u + shift};
+        const auto move = fixture.Emit(ValueOpcode::DppMoveU32, {prefix, enabled});
+        move.Instruction()->SetFlags(flags);
+        const auto move_f = fixture.Emit(ValueOpcode::BitCastF32U32, {move});
+        // In mode 1, shift==1 simulates RemoveIdentities cancelling BitCastF32U32(BitCastU32F32(f_source)).
+        const auto prev_f = (mode == 1 && shift == 1u)
+            ? f_source
+            : fixture.Emit(ValueOpcode::BitCastF32U32, {prefix});
+        const auto combined_f = fixture.Emit(tc.source_op, {move_f, prev_f});
+        const auto combined_u = fixture.Emit(ValueOpcode::BitCastU32F32, {combined_f});
+        const auto update = fixture.Emit(ValueOpcode::DppUpdateU32, {combined_u, prefix, enabled});
+        update.Instruction()->SetFlags(flags);
+        prefix = update;
+      }
+      const auto cross = fixture.Emit(ValueOpcode::Permlane16U32,
+          {prefix, Value(UINT32_MAX), Value(UINT32_MAX), enabled});
+      cross.Instruction()->SetFlags(PermlaneFlags{.x16 = true, .fetch_inactive = false, .bound_control = true});
+      const auto cross_write = fixture.Emit(ValueOpcode::SelectU32, {enabled, cross, u_source});
+      const auto pref_f = fixture.Emit(ValueOpcode::BitCastF32U32, {prefix});
+      const auto cross_f = fixture.Emit(ValueOpcode::BitCastF32U32, {cross_write});
+      const auto combined_f = fixture.Emit(tc.source_op, {pref_f, cross_f});
+      const auto combined_u = fixture.Emit(ValueOpcode::BitCastU32F32, {combined_f});
+      const auto final_v = fixture.Emit(ValueOpcode::SelectU32, {enabled, combined_u, prefix});
+      const auto low = fixture.Emit(ValueOpcode::ReadLane, {final_v, Value(31u)});
+      const auto high = fixture.Emit(ValueOpcode::ReadLane, {final_v, Value(63u)});
+      const auto low_f = fixture.Emit(ValueOpcode::BitCastF32U32, {low});
+      const auto high_f = fixture.Emit(ValueOpcode::BitCastF32U32, {high});
+      const auto result = fixture.Emit(tc.source_op, {low_f, high_f});
+      const auto result_u = fixture.Emit(ValueOpcode::BitCastU32F32, {result});
+      const auto use = fixture.Emit(ValueOpcode::ReferenceU32, {result_u});
+      fixture.BlockAt().terminator.kind = Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::Return;
+      ValidateProgram(fixture.program, true);
+      if (mode != 2) {
+        Check(EliminateReadLane(fixture.program, 64u, true, false).rewritten_reductions == 0,
+              (std::string("float reduction fired with float_reductions=false for ") + tc.name).c_str());
+      }
+      const auto stats = EliminateReadLane(fixture.program, 64u, true, true);
+      if (mode == 2) {
+        Check(stats.rewritten_reductions == 0,
+              (std::string("wrong neutral matched for ") + tc.name).c_str());
+      } else {
+        Check(stats.rewritten_reductions == 1,
+              (std::string("float reduction missed ") + tc.name).c_str());
+        const auto *red = result_u.Instruction()->Arg(0).ResolveInstruction();
+        Check(red != nullptr && red->GetOpcode() == tc.target_op,
+              (std::string("wrong float reduction opcode for ") + tc.name).c_str());
+        if (mode == 1) {
+          Check(red->Arg(0).Resolve() == f_source.Resolve(),
+                "literal bitcast-cancelled float reduction did not reuse f32 source");
+        }
+        (void)use;
+        ValidateProgram(fixture.program, true);
+      }
+    }
+  }
+
+  // Cross-block LogicalNot witness (e.g. EXEC = !cond from entry block, then s_orn2_saveexec_b64).
+  {
+    Fixture fixture(2);
+    const auto lane = fixture.Emit(ValueOpcode::LaneId, {}, 0, 0);
+    const auto cond = fixture.Emit(ValueOpcode::ULessThan32, {lane, Value(19u)}, 0, 0);
+    const auto inverted = fixture.Emit(ValueOpcode::LogicalNot, {cond}, 0, 0);
+    fixture.BlockAt(0).AddBranch(&fixture.BlockAt(1));
+    fixture.BlockAt(0).terminator.kind =
+        Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::Branch;
+    fixture.BlockAt(0).terminator.true_block = &fixture.BlockAt(1);
+
+    const auto enabled = fixture.Emit(ValueOpcode::LogicalOr, {cond, inverted}, 0, 1);
+    const auto seed = fixture.Emit(ValueOpcode::SelectU32, {inverted, lane, Value(0u)}, 0, 1);
+    auto prefix = fixture.Emit(ValueOpcode::SelectU32, {enabled, seed, lane}, 0, 1);
+    for (const uint32_t shift : {1u, 2u, 4u, 8u}) {
+      DppMoveFlags flags{.control = 0x110u + shift};
+      const auto move = fixture.Emit(ValueOpcode::DppMoveU32, {prefix, enabled}, 0, 1);
+      move.Instruction()->SetFlags(flags);
+      const auto combined = fixture.Emit(ValueOpcode::BitwiseOr32, {move, prefix}, 0, 1);
+      const auto update = fixture.Emit(ValueOpcode::DppUpdateU32, {combined, prefix, enabled}, 0, 1);
+      update.Instruction()->SetFlags(flags);
+      prefix = update;
+    }
+    const auto cross = fixture.Emit(ValueOpcode::Permlane16U32,
+        {prefix, Value(UINT32_MAX), Value(UINT32_MAX), enabled}, 0, 1);
+    cross.Instruction()->SetFlags(PermlaneFlags{.x16 = true, .fetch_inactive = false, .bound_control = true});
+    const auto cross_write = fixture.Emit(ValueOpcode::SelectU32, {enabled, cross, lane}, 0, 1);
+    const auto combined = fixture.Emit(ValueOpcode::BitwiseOr32, {prefix, cross_write}, 0, 1);
+    const auto final_v = fixture.Emit(ValueOpcode::SelectU32, {enabled, combined, prefix}, 0, 1);
+    const auto low = fixture.Emit(ValueOpcode::ReadLane, {final_v, Value(31u)}, 0, 1);
+    const auto high = fixture.Emit(ValueOpcode::ReadLane, {final_v, Value(63u)}, 0, 1);
+    const auto result = fixture.Emit(ValueOpcode::BitwiseOr32, {low, high}, 0, 1);
+    const auto use = fixture.Emit(ValueOpcode::ReferenceU32, {result}, 0, 1);
+    fixture.BlockAt(1).terminator.kind =
+        Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::Return;
+    ValidateProgram(fixture.program, true);
+    const auto stats = EliminateReadLane(fixture.program, 64u);
+    Check(stats.rewritten_reductions == 1 &&
+              use.Instruction()->Arg(0).ResolveInstruction()->GetOpcode() ==
+                  ValueOpcode::SubgroupBitwiseOrU32,
+          "cross-block inverted EXEC witness reduction failed");
+    ValidateProgram(fixture.program, true);
+  }
+}
+
 void TestOptimizationPipeline() {
   Fixture fixture;
   const auto sum = fixture.Emit(ValueOpcode::IAdd32, {Value(40u), Value(2u)});
@@ -940,6 +1129,7 @@ int main() {
     TestConstantBufferBounds();
     TestReadLaneElimination();
     TestCompleteUMinReduction();
+    TestGeneralizedWaveReductions();
     TestOptimizationPipeline();
     TestControlFlowValueSurvivesReadLaneFolding();
     TestDeadPhiCyclesAndPlanningRoots();

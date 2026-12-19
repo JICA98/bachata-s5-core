@@ -158,9 +158,124 @@ IR::MemoryInfo LdsWord() {
 
 } // namespace
 
-std::optional<HalfRatePlan> MakeHalfRatePlan(const Decoder::Program& decoded, uint8_t variant,
-                                             uint32_t lds_dwords, uint8_t fill_mode, bool capture,
-                                             std::string* reason) {
+std::optional<HalfRatePlan> MakeHalfRatePlan(uint64_t shader_hash, const Decoder::Program& decoded,
+                                             uint8_t variant, uint32_t lds_dwords, uint8_t fill_mode,
+                                             bool capture, std::string* reason) {
+	if (const auto* ds = H::FindDsLighting(shader_hash); ds != nullptr) {
+		const bool pass2 = (variant == H::kVariantAdaptive) && (fill_mode == H::kFillRetracePass);
+		if (pass2) {
+			// Pass 2 runs 100% native 8x8 shader; only verify pc 0 and s_endpgm exist.
+			if (FindPc(decoded, 0u) == nullptr || FindPc(decoded, ds->pc_end) == nullptr) {
+				if (reason != nullptr) *reason = "DS lighting pass2 missing entry/end";
+				return std::nullopt;
+			}
+			HalfRatePlan plan;
+			plan.half         = true;
+			plan.ds_lighting  = ds;
+			plan.retrace      = true;
+			plan.retrace_pass = true;
+			return plan;
+		}
+		const auto check_inst = [&](uint32_t pc, Opcode op, bool allow_x16 = false) -> const Decoder::Instruction* {
+			const auto* inst = FindPc(decoded, pc);
+			if (inst == nullptr) return nullptr;
+			if (inst->opcode != op && !(allow_x16 && inst->opcode == Opcode::S_LOAD_DWORDX16)) return nullptr;
+			return inst;
+		};
+		const auto* srt8_i   = check_inst(ds->pc_srt8_load, Opcode::S_LOAD_DWORDX2);
+		const auto* wg_i     = check_inst(ds->pc_wg_hook, ds->family_b ? Opcode::V_ADD_NC_U32 : Opcode::V_LSHL_ADD_U32);
+		const auto* tile_i   = check_inst(ds->pc_tile_load, Opcode::BUFFER_LOAD_FORMAT_X);
+		const auto* cx_i     = check_inst(ds->pc_coord_x, Opcode::V_LSHL_ADD_U32);
+		const auto* cy_i     = check_inst(ds->pc_coord_y, Opcode::V_LSHL_ADD_U32);
+		const auto* srt0_i   = check_inst(ds->pc_srt0_load, Opcode::S_LOAD_DWORDX2);
+		const auto* mdesc_i  = check_inst(ds->pc_mat_desc, Opcode::S_LOAD_DWORDX8);
+		const auto* mload_i  = check_inst(ds->pc_mat_load, Opcode::IMAGE_LOAD);
+		const auto* ddesc_i  = check_inst(ds->pc_depth_desc, Opcode::S_LOAD_DWORDX8);
+		const auto* dload_i  = check_inst(ds->pc_depth_load, Opcode::IMAGE_LOAD);
+		const auto* gdesc_i  = check_inst(ds->pc_gbuf_desc, Opcode::S_LOAD_DWORDX8, true);
+		const auto* g1_i     = check_inst(ds->pc_gbuf1_load, Opcode::IMAGE_LOAD);
+		const auto* g0_i     = check_inst(ds->pc_gbuf0_load, Opcode::IMAGE_LOAD);
+		const auto* cdesc_i  = check_inst(ds->pc_color_desc, Opcode::S_LOAD_DWORDX8);
+		const auto* cload_i  = check_inst(ds->pc_color_load, Opcode::IMAGE_LOAD);
+		const auto* cstore_i = check_inst(ds->pc_color_store, Opcode::IMAGE_STORE);
+		const auto* end_i    = check_inst(ds->pc_end, Opcode::S_ENDPGM);
+		const Decoder::Instruction* ldesc_i  = ds->family_b ? check_inst(ds->pc_luma_desc, Opcode::S_LOAD_DWORDX8) : nullptr;
+		const Decoder::Instruction* lstore_i = ds->family_b ? check_inst(ds->pc_luma_store, Opcode::IMAGE_STORE) : nullptr;
+		if (!srt8_i || !wg_i || !tile_i || !cx_i || !cy_i || !srt0_i || !mdesc_i || !mload_i ||
+		    !ddesc_i || !dload_i || !gdesc_i || !g1_i || !g0_i || !cdesc_i || !cload_i || !cstore_i || !end_i ||
+		    (ds->family_b && (!ldesc_i || !lstore_i))) {
+			if (reason != nullptr) *reason = "DS lighting opcode/pc mismatch";
+			return std::nullopt;
+		}
+		const uint32_t patch_dwords = H::kLdsDwords + H::kAdaptiveLdsDwords;
+		if (lds_dwords < patch_dwords) {
+			if (reason != nullptr) *reason = "DS lighting LDS size too small";
+			return std::nullopt;
+		}
+		HalfRatePlan plan;
+		plan.half                = true;
+		plan.ds_lighting         = ds;
+		plan.retrace             = true;
+		plan.retrace_pass        = false;
+		plan.adaptive_base_bytes = (lds_dwords - H::kAdaptiveLdsDwords) * 4u;
+		plan.lds_base_bytes      = (lds_dwords - patch_dwords) * 4u;
+		plan.srt0_load           = *srt0_i;
+		plan.srt8_load           = *srt8_i;
+		plan.material_desc       = *mdesc_i;
+		plan.material_load       = *mload_i;
+		plan.depth_desc          = *ddesc_i;
+		plan.depth_load          = *dload_i;
+		plan.gbuffer_desc        = *gdesc_i;
+		plan.gbuffer_load        = *g1_i;
+		plan.gbuffer_load0       = *g0_i;
+		plan.color_desc          = *cdesc_i;
+		plan.color_load          = *cload_i;
+		plan.color_store         = *cstore_i;
+		if (ds->family_b) {
+			plan.luma_desc  = *ldesc_i;
+			plan.luma_store = *lstore_i;
+		}
+		return plan;
+	}
+	if (shader_hash == H::kDsSunShadowHash) {
+		const std::array kDsSunExpected {
+		    Expect {H::kDsSunPcCoordX, Opcode::V_LSHL_ADD_U32,
+		            [](const Decoder::Instruction& i) { return IsVgpr(i.dst, 16) && IsSgpr(i.src0, 2); }},
+		    Expect {H::kDsSunPcCoordY, Opcode::V_LSHL_ADD_U32,
+		            [](const Decoder::Instruction& i) { return IsVgpr(i.dst, 17) && IsSgpr(i.src0, 3); }},
+		    Expect {H::kDsSunPcDepthDesc, Opcode::S_LOAD_DWORDX8,
+		            [](const Decoder::Instruction& i) { return IsSgpr(i.dst, 4) && IsSgpr(i.src0, 20) && i.offset == 0x980u; }},
+		    Expect {H::kDsSunPcDepthLoad, Opcode::IMAGE_LOAD,
+		            [](const Decoder::Instruction& i) { return IsVgpr(i.dst, 2) && IsVgpr(i.src0, 16) && i.dmask == 0x1u; }},
+		    Expect {H::kDsSunPcColorDesc, Opcode::S_LOAD_DWORDX8,
+		            [](const Decoder::Instruction& i) { return IsSgpr(i.dst, 0) && IsSgpr(i.src0, 22) && i.offset == 0x30u; }},
+		    Expect {H::kDsSunPcColorStore, Opcode::IMAGE_STORE,
+		            [](const Decoder::Instruction& i) { return IsVgpr(i.dst, 0) && IsVgpr(i.src0, 16) && i.dmask == 0x3u; }},
+		    Expect {H::kDsSunPcEnd, Opcode::S_ENDPGM, Any},
+		};
+		for (const auto& expect: kDsSunExpected) {
+			const auto* inst = FindPc(decoded, expect.pc);
+			if (inst == nullptr || inst->opcode != expect.opcode || !expect.shape(*inst)) {
+				if (reason != nullptr) {
+					*reason = "DS sun shadow mismatch at pc 0x" + std::to_string(expect.pc);
+				}
+				return std::nullopt;
+			}
+		}
+		if (lds_dwords < H::kLdsDwords) {
+			if (reason != nullptr) *reason = "DS sun shadow LDS size too small";
+			return std::nullopt;
+		}
+		HalfRatePlan plan;
+		plan.half           = true;
+		plan.ds_sun_shadow  = true;
+		plan.lds_base_bytes = (lds_dwords - H::kLdsDwords) * 4u;
+		plan.depth_desc     = *FindPc(decoded, H::kDsSunPcDepthDesc);
+		plan.depth_load     = *FindPc(decoded, H::kDsSunPcDepthLoad);
+		plan.color_desc     = *FindPc(decoded, H::kDsSunPcColorDesc);
+		plan.color_store    = *FindPc(decoded, H::kDsSunPcColorStore);
+		return plan;
+	}
 	for (const auto& expect: kExpected) {
 		const auto* inst = FindPc(decoded, expect.pc);
 		if (inst == nullptr || inst->opcode != expect.opcode || !expect.shape(*inst)) {
@@ -262,6 +377,44 @@ void Translator::HalfRateBefore(const Decoder::Instruction& inst) {
 	if (half_rate == nullptr) {
 		return;
 	}
+	if (half_rate->ds_lighting != nullptr) {
+		const auto* ds = half_rate->ds_lighting;
+		if (half_rate->retrace_pass) {
+			if (inst.pc == 0u) DsLightingPass2Group();
+			return;
+		}
+		if (inst.pc == 0u) {
+			DsLightingEntry();
+		} else if (inst.pc == ds->pc_color_store) {
+			using O = IR::ValueOpcode;
+			const auto idx = DsLightingSampleIndex();
+			const auto dr = HalfRateFloatOp(O::FPSub32, ir.BitCastF32(ir.GetVectorReg(static_cast<IR::VectorReg>(0))),
+			                                ir.BitCastF32(ir.GetVectorReg(static_cast<IR::VectorReg>(H::kRegDsOldR))));
+			const auto dg = HalfRateFloatOp(O::FPSub32, ir.BitCastF32(ir.GetVectorReg(static_cast<IR::VectorReg>(1))),
+			                                ir.BitCastF32(ir.GetVectorReg(static_cast<IR::VectorReg>(H::kRegDsOldG))));
+			const auto db = HalfRateFloatOp(O::FPSub32, ir.BitCastF32(ir.GetVectorReg(static_cast<IR::VectorReg>(2))),
+			                                ir.BitCastF32(ir.GetVectorReg(static_cast<IR::VectorReg>(H::kRegDsOldB))));
+			HalfRateStash(Color + 0u, idx, ir.BitCastU32(dr));
+			HalfRateStash(Color + 1u, idx, ir.BitCastU32(dg));
+			HalfRateStash(Color + 2u, idx, ir.BitCastU32(db));
+			HalfRateStash(Valid, idx, HalfRateConst(1));
+			m_ds_saved_exec = ir.GetExec();
+			ir.SetExec(IR::U1(IR::Value(false))); // defer store until edge check
+		} else if (ds->family_b && inst.pc == ds->pc_luma_store) {
+			HalfRateStash(Luma, DsLightingSampleIndex(), ir.GetVectorReg(static_cast<IR::VectorReg>(ds->luma_reg)));
+			m_ds_saved_exec = ir.GetExec();
+			ir.SetExec(IR::U1(IR::Value(false)));
+		} else if (inst.pc == ds->pc_end) {
+			DsLightingReconstruct();
+		}
+		return;
+	}
+	if (half_rate->ds_sun_shadow) {
+		if (inst.pc == H::kDsSunPcEnd) {
+			DsSunShadowReconstruct();
+		}
+		return;
+	}
 	if (half_rate->adaptive && H::CheckEnabled() && inst.pc == 0x1d7cu) {
 		ir.SetVectorReg(static_cast<IR::VectorReg>(kRegLightIterations), HalfRateConst(0)); // light loop entry
 	}
@@ -307,6 +460,46 @@ void Translator::HalfRateBefore(const Decoder::Instruction& inst) {
 
 void Translator::HalfRateAfter(const Decoder::Instruction& inst) {
 	if (half_rate == nullptr) {
+		return;
+	}
+	if (half_rate->ds_lighting != nullptr) {
+		if (half_rate->retrace_pass) return;
+		const auto* ds = half_rate->ds_lighting;
+		if (inst.pc == ds->pc_wg_hook) {
+			DsLightingWgHook();
+		} else if (ds->family_b && inst.pc == ds->pc_tile_load) {
+			DsLightingTileLoad();
+		} else if (inst.pc == ds->pc_coord_x) {
+			DsLightingCoordX();
+		} else if (inst.pc == ds->pc_coord_y) {
+			DsLightingCoordY();
+		} else if (inst.pc == ds->pc_depth_load) {
+			HalfRateStash(Depth, DsLightingSampleIndex(), ir.GetVectorReg(static_cast<IR::VectorReg>(ds->depth_reg)));
+		} else if (inst.pc == ds->pc_gbuf1_load) {
+			HalfRateStash(Gbuffer + 1u, DsLightingSampleIndex(), ir.GetVectorReg(static_cast<IR::VectorReg>(ds->gbuf1_reg)));
+		} else if (inst.pc == ds->pc_gbuf0_load) {
+			HalfRateStash(Gbuffer + 0u, DsLightingSampleIndex(), ir.GetVectorReg(static_cast<IR::VectorReg>(ds->gbuf0_reg)));
+		} else if (inst.pc == ds->pc_color_load) {
+			ir.SetVectorReg(static_cast<IR::VectorReg>(H::kRegDsOldR), ir.GetVectorReg(static_cast<IR::VectorReg>(0)));
+			ir.SetVectorReg(static_cast<IR::VectorReg>(H::kRegDsOldG), ir.GetVectorReg(static_cast<IR::VectorReg>(1)));
+			ir.SetVectorReg(static_cast<IR::VectorReg>(H::kRegDsOldB), ir.GetVectorReg(static_cast<IR::VectorReg>(2)));
+		} else if (inst.pc == ds->pc_color_store || (ds->family_b && inst.pc == ds->pc_luma_store)) {
+			ir.SetExec(m_ds_saved_exec);
+		}
+		return;
+	}
+	if (half_rate->ds_sun_shadow) {
+		switch (inst.pc) {
+			case H::kDsSunPcCoordY: DsSunShadowRemap(); break;
+			case H::kDsSunPcDepthLoad:
+				HalfRateStash(Depth, HalfRateFlatIndex(), ir.GetVectorReg(static_cast<IR::VectorReg>(2)));
+				break;
+			case H::kDsSunPcColorStore:
+				HalfRateStash(Color + 0u, HalfRateFlatIndex(), ir.GetVectorReg(static_cast<IR::VectorReg>(0)));
+				HalfRateStash(Color + 1u, HalfRateFlatIndex(), ir.GetVectorReg(static_cast<IR::VectorReg>(1)));
+				break;
+			default: break;
+		}
 		return;
 	}
 	if (half_rate->adaptive && H::CheckEnabled() && (inst.pc == 0x1de4u || inst.pc == 0x1df0u)) {
@@ -1055,6 +1248,430 @@ void Translator::HalfRateLoopExit() {
 
 	ir.SetBlock(loop.exit);
 	ir.SetBlock(loop.end);
+}
+
+// Demon's Souls SunShadowResolve (0xba9b4c16e6c5919a): each 8x8 host workgroup covers a 16x16
+// screen super-tile (4x fewer Wave64s). Each thread shades the even/even pixel of its 2x2 and
+// reconstructs the remaining 3 pixels via reverse-Z depth-bilateral filtering from LDS samples.
+void Translator::DsSunShadowRemap() {
+	const auto wg_x = IR::U32(ir.Emit(IR::ValueOpcode::GetBuiltin,
+	                                  {IR::Value(static_cast<uint32_t>(IR::StageInputKind::WorkgroupId)), IR::Value(0u)}));
+	const auto wg_y = IR::U32(ir.Emit(IR::ValueOpcode::GetBuiltin,
+	                                  {IR::Value(static_cast<uint32_t>(IR::StageInputKind::WorkgroupId)), IR::Value(1u)}));
+	const auto origin_x = ir.ShiftLeftLogical(wg_x, HalfRateConst(4));
+	const auto origin_y = ir.ShiftLeftLogical(wg_y, HalfRateConst(4));
+	ir.SetVectorReg(static_cast<IR::VectorReg>(H::kRegOriginX), origin_x);
+	ir.SetVectorReg(static_cast<IR::VectorReg>(H::kRegOriginY), origin_y);
+	ir.SetVectorReg(static_cast<IR::VectorReg>(16),
+	                ir.IAdd(origin_x, ir.ShiftLeftLogical(HalfRateLocal(0), HalfRateConst(1))));
+	ir.SetVectorReg(static_cast<IR::VectorReg>(17),
+	                ir.IAdd(origin_y, ir.ShiftLeftLogical(HalfRateLocal(1), HalfRateConst(1))));
+}
+
+void Translator::DsSunShadowReconstruct() {
+	using O = IR::ValueOpcode;
+	ir.Emit(O::Barrier);
+	ir.SetExec(IR::U1(IR::Value(true)));
+
+	const auto f   = [&](IR::U32 bits) { return ir.BitCastF32(bits); };
+	const auto add = [&](IR::F32 a, IR::F32 b) { return HalfRateFloatOp(O::FPAdd32, a, b); };
+	const auto sub = [&](IR::F32 a, IR::F32 b) { return HalfRateFloatOp(O::FPSub32, a, b); };
+	const auto mul = [&](IR::F32 a, IR::F32 b) { return HalfRateFloatOp(O::FPMul32, a, b); };
+	const auto rcp = [&](IR::F32 a) { return IR::F32(ir.Emit(O::FPRecip32, {a})); };
+	const auto abs = [&](IR::F32 a) { return IR::F32(ir.Emit(O::FPAbs32, {a})); };
+	const auto one = HalfRateFloat(1.0f);
+	const auto falloff = [&](IR::F32 t) { return rcp(add(one, mul(t, t))); };
+
+	const auto bx       = ir.ShiftLeftLogical(HalfRateLocal(0), HalfRateConst(1));
+	const auto by       = ir.ShiftLeftLogical(HalfRateLocal(1), HalfRateConst(1));
+	const auto origin_x = ir.GetVectorReg(static_cast<IR::VectorReg>(H::kRegOriginX));
+	const auto origin_y = ir.GetVectorReg(static_cast<IR::VectorReg>(H::kRegOriginY));
+
+	const std::array<std::pair<uint32_t, uint32_t>, 3> offsets {{{1u, 0u}, {0u, 1u}, {1u, 1u}}};
+	for (const auto [dx_pixel, dy_pixel]: offsets) {
+		const auto tx = ir.IAdd(bx, HalfRateConst(dx_pixel));
+		const auto ty = ir.IAdd(by, HalfRateConst(dy_pixel));
+		ir.SetVectorReg(static_cast<IR::VectorReg>(16), ir.IAdd(origin_x, tx));
+		ir.SetVectorReg(static_cast<IR::VectorReg>(17), ir.IAdd(origin_y, ty));
+		TranslateInstruction(half_rate->depth_desc);
+		TranslateInstruction(half_rate->depth_load);
+
+		const auto own_d     = f(ir.GetVectorReg(static_cast<IR::VectorReg>(2)));
+		const auto non_sky   = IR::U1(ir.Emit(O::FPOrdGreaterThan32, {abs(own_d), HalfRateFloat(0.0f)}));
+		const auto own_scale = rcp(HalfRateFloatOp(O::FPMax32, abs(own_d), HalfRateFloat(1e-6f)));
+		const auto ftx       = IR::F32(ir.Emit(O::ConvertF32U32, {tx}));
+		const auto fty       = IR::F32(ir.Emit(O::ConvertF32U32, {ty}));
+
+		auto c0     = HalfRateFloat(0.0f);
+		auto c1     = HalfRateFloat(0.0f);
+		auto weight = HalfRateFloat(0.0f);
+		const std::vector<uint32_t> xs = dx_pixel != 0u ? std::vector<uint32_t> {0u, 2u} : std::vector<uint32_t> {0u};
+		const std::vector<uint32_t> ys = dy_pixel != 0u ? std::vector<uint32_t> {0u, 2u} : std::vector<uint32_t> {0u};
+		for (const uint32_t oy: ys) {
+			for (const uint32_t ox: xs) {
+				const auto cx      = ir.IAdd(bx, HalfRateConst(ox));
+				const auto cy      = ir.IAdd(by, HalfRateConst(oy));
+				const auto in_tile = ir.LogicalAnd(ir.ULessThan(cx, HalfRateConst(kLastSample + 1u)),
+				                                   ir.ULessThan(cy, HalfRateConst(kLastSample + 1u)));
+				const auto safe_x  = IR::U32(ir.Emit(O::UMin32, {cx, HalfRateConst(kLastSample)}));
+				const auto safe_y  = IR::U32(ir.Emit(O::UMin32, {cy, HalfRateConst(kLastSample)}));
+				const auto index   = ir.IAdd(ir.ShiftRightLogical(safe_x, HalfRateConst(1)),
+				                             ir.ShiftLeftLogical(ir.ShiftRightLogical(safe_y, HalfRateConst(1)), HalfRateConst(3)));
+				const auto dx      = sub(ftx, IR::F32(ir.Emit(O::ConvertF32U32, {safe_x})));
+				const auto dy      = sub(fty, IR::F32(ir.Emit(O::ConvertF32U32, {safe_y})));
+				const auto spatial = rcp(add(one, mul(add(mul(dx, dx), mul(dy, dy)), HalfRateFloat(kSpatialScale))));
+				const auto s_d     = f(HalfRateLoad(Depth, index));
+				const auto depth_w = falloff(mul(mul(abs(sub(s_d, own_d)), own_scale), HalfRateFloat(kDepthSharpness)));
+				const auto w       = IR::F32(ir.Emit(O::SelectF32, {in_tile, mul(spatial, depth_w), HalfRateFloat(0.0f)}));
+				c0     = IR::F32(ir.Emit(O::FPFma32, {w, f(HalfRateLoad(Color + 0u, index)), c0}));
+				c1     = IR::F32(ir.Emit(O::FPFma32, {w, f(HalfRateLoad(Color + 1u, index)), c1}));
+				weight = add(weight, w);
+			}
+		}
+		const auto any   = IR::U1(ir.Emit(O::FPOrdGreaterThan32, {weight, HalfRateFloat(0.0f)}));
+		const auto scale = IR::F32(ir.Emit(O::SelectF32, {any, rcp(HalfRateFloatOp(O::FPMax32, weight, HalfRateFloat(1e-37f))), HalfRateFloat(0.0f)}));
+		const auto out0  = IR::F32(ir.Emit(O::SelectF32, {non_sky, mul(c0, scale), one}));
+		const auto out1  = IR::F32(ir.Emit(O::SelectF32, {non_sky, mul(c1, scale), one}));
+		ir.SetVectorReg(static_cast<IR::VectorReg>(0), ir.BitCastU32(out0));
+		ir.SetVectorReg(static_cast<IR::VectorReg>(1), ir.BitCastU32(out1));
+		TranslateInstruction(half_rate->color_desc);
+		TranslateInstruction(half_rate->color_store);
+	}
+}
+
+// Demon's Souls 4-tile-packed adaptive HalfRateTiles for the 5 retail deferred lighting shaders.
+// Each 8x8 Wave64 packs 4 independent 8x8 guest tiles (subtile = lane >> 4, one 16-lane AMD DPP
+// row per tile) using a DPP-safe 2-bit swizzle:
+//   sx = lane & 3                                  (0..3 -> even local X = sx*2)
+//   sy = ((lane >> 2) & 1) * 2 + ((lane >> 3) & 1) (0..3 -> even local Y = sy*2)
+// So quad_perm:[1,0,3,2] (lane^1) pairs horizontal neighbors and row_ror:8 (lane^8) pairs vertical
+// neighbors strictly within the same 16-lane subtile.
+// Sample LDS index is contiguous per subtile: (subtile << 4) | (sy << 2) | sx.
+IR::U32 Translator::DsLightingSampleIndex() {
+	const auto lane    = HalfRateFlatIndex();
+	const auto subtile = ir.ShiftRightLogical(lane, HalfRateConst(4));
+	const auto sx      = ir.BitwiseAnd(lane, HalfRateConst(3));
+	const auto sy      = ir.BitwiseOr(ir.ShiftLeftLogical(ir.BitwiseAnd(ir.ShiftRightLogical(lane, HalfRateConst(2)), HalfRateConst(1)), HalfRateConst(1)),
+	                                  ir.BitwiseAnd(ir.ShiftRightLogical(lane, HalfRateConst(3)), HalfRateConst(1)));
+	return ir.BitwiseOr(ir.ShiftLeftLogical(subtile, HalfRateConst(4)),
+	                    ir.BitwiseOr(ir.ShiftLeftLogical(sy, HalfRateConst(2)), sx));
+}
+
+void Translator::DsLightingPass2Group() {
+	const auto idx = ir.IAdd(HalfRateConst(4),
+	                         IR::U32(ir.Emit(IR::ValueOpcode::UMin32,
+	                                         {HalfRateWorkgroupId(), HalfRateConst(H::kRetraceEntries - 1u)})));
+	const auto guest_wg = IR::U32(ir.Emit(IR::ValueOpcode::RetraceLoadU32, {idx}));
+	ir.SetScalarReg(static_cast<IR::ScalarReg>(2), guest_wg);
+	ir.SetScalarMaskTag(static_cast<IR::ScalarReg>(2), IR::U1(IR::Value(false)));
+}
+
+void Translator::DsLightingEntry() {
+	const auto lane     = HalfRateFlatIndex();
+	const auto subtile  = ir.ShiftRightLogical(lane, HalfRateConst(4));
+	const auto guest_wg = ir.BitwiseOr(ir.ShiftLeftLogical(HalfRateWorkgroupId(), HalfRateConst(2)), subtile);
+	const auto orig_wg  = IR::U32(ir.Emit(IR::ValueOpcode::RetraceLoadU32, {HalfRateConst(3)}));
+	const auto in_range = ir.ULessThan(guest_wg, orig_wg);
+	ir.SetVectorReg(static_cast<IR::VectorReg>(H::kRegDsGuestWg), guest_wg);
+	ir.SetVectorReg(static_cast<IR::VectorReg>(H::kRegDsInRange), ir.Select(in_range, HalfRateConst(1), HalfRateConst(0)));
+	ir.SetVectorReg(static_cast<IR::VectorReg>(H::kRegExtentX), HalfRateConst(0));
+	ir.SetVectorReg(static_cast<IR::VectorReg>(H::kRegExtentY), HalfRateConst(0));
+	HalfRateStash(Valid, DsLightingSampleIndex(), HalfRateConst(0));
+	const auto exec = ir.GetExec();
+	ir.SetExec(ir.IEqual(lane, HalfRateConst(0)));
+	WriteSharedU32(1, HalfRateConst(half_rate->adaptive_base_bytes), {HalfRateConst(0), IR::Value(0u), IR::Value(0u), IR::Value(0u)},
+	               LdsWord(), current_pc);
+	ir.SetExec(exec);
+}
+
+void Translator::DsLightingWgHook() {
+	const auto* ds       = half_rate->ds_lighting;
+	const auto  in_range = ir.INotEqual(ir.GetVectorReg(static_cast<IR::VectorReg>(H::kRegDsInRange)), HalfRateConst(0));
+	const auto  safe_wg  = ir.Select(in_range, ir.GetVectorReg(static_cast<IR::VectorReg>(H::kRegDsGuestWg)), HalfRateConst(0));
+	if (ds->family_b) {
+		// After `v_add_nc_u32 v2, s2, v2`: replace s2 contribution with safe_wg.
+		const auto v2 = ir.GetVectorReg(static_cast<IR::VectorReg>(2));
+		const auto s2 = ir.GetScalarReg(static_cast<IR::ScalarReg>(2));
+		ir.SetVectorReg(static_cast<IR::VectorReg>(2), ir.IAdd(ir.ISub(v2, s2), safe_wg));
+	} else {
+		// After `v_lshl_add_u32 v0, s2, 3, v0`: inject per-subtile safe_wg and swizzled (2*sx, 2*sy).
+		const auto lane = HalfRateFlatIndex();
+		const auto sx   = ir.BitwiseAnd(lane, HalfRateConst(3));
+		const auto sy   = ir.BitwiseOr(ir.ShiftLeftLogical(ir.BitwiseAnd(ir.ShiftRightLogical(lane, HalfRateConst(2)), HalfRateConst(1)), HalfRateConst(1)),
+		                               ir.BitwiseAnd(ir.ShiftRightLogical(lane, HalfRateConst(3)), HalfRateConst(1)));
+		ir.SetVectorReg(static_cast<IR::VectorReg>(0),
+		                ir.BitwiseOr(ir.ShiftLeftLogical(safe_wg, HalfRateConst(3)), ir.ShiftLeftLogical(sx, HalfRateConst(1))));
+		ir.SetVectorReg(static_cast<IR::VectorReg>(1), ir.ShiftLeftLogical(sy, HalfRateConst(1)));
+	}
+}
+
+void Translator::DsLightingTileLoad() {
+	// Family B only: after `buffer_load_format_x v2, v2, s[8:11]`, compute per-lane (tile_ox, tile_oy)
+	// in VGPRs so we bypass the shader's `v_readfirstlane_b32` scalar division.
+	const auto tile_id = ir.GetVectorReg(static_cast<IR::VectorReg>(2));
+	const auto tiles_w = IR::U32(ir.Emit(IR::ValueOpcode::UMax32,
+	                                     {ir.GetScalarReg(static_cast<IR::ScalarReg>(12)), HalfRateConst(1)}));
+	const auto tile_y  = IR::U32(ir.Emit(IR::ValueOpcode::UDiv32, {tile_id, tiles_w}));
+	const auto tile_x  = ir.ISub(tile_id, ir.IMul(tile_y, tiles_w));
+	ir.SetVectorReg(static_cast<IR::VectorReg>(H::kRegOriginX), ir.ShiftLeftLogical(tile_x, HalfRateConst(3)));
+	ir.SetVectorReg(static_cast<IR::VectorReg>(H::kRegOriginY), ir.ShiftLeftLogical(tile_y, HalfRateConst(3)));
+}
+
+void Translator::DsLightingCoordX() {
+	const auto* ds       = half_rate->ds_lighting;
+	const auto  in_range = ir.INotEqual(ir.GetVectorReg(static_cast<IR::VectorReg>(H::kRegDsInRange)), HalfRateConst(0));
+	const auto  rx       = static_cast<IR::VectorReg>(ds->coord_x_reg);
+	if (ds->family_b) {
+		const auto lane = HalfRateFlatIndex();
+		const auto sx   = ir.BitwiseAnd(lane, HalfRateConst(3));
+		const auto px   = ir.IAdd(ir.GetVectorReg(static_cast<IR::VectorReg>(H::kRegOriginX)),
+		                          ir.ShiftLeftLogical(sx, HalfRateConst(1)));
+		ir.SetVectorReg(rx, ir.Select(in_range, px, HalfRateConst(0xffffffffu)));
+	} else {
+		const auto px = ir.GetVectorReg(rx);
+		ir.SetVectorReg(static_cast<IR::VectorReg>(H::kRegOriginX), ir.BitwiseAnd(px, HalfRateConst(~7u)));
+		ir.SetVectorReg(rx, ir.Select(in_range, px, HalfRateConst(0xffffffffu)));
+	}
+}
+
+void Translator::DsLightingCoordY() {
+	const auto* ds       = half_rate->ds_lighting;
+	const auto  in_range = ir.INotEqual(ir.GetVectorReg(static_cast<IR::VectorReg>(H::kRegDsInRange)), HalfRateConst(0));
+	const auto  ry       = static_cast<IR::VectorReg>(ds->coord_y_reg);
+	ir.SetVectorReg(static_cast<IR::VectorReg>(H::kRegExtentX), ir.GetScalarReg(static_cast<IR::ScalarReg>(13)));
+	ir.SetVectorReg(static_cast<IR::VectorReg>(H::kRegExtentY), ir.GetScalarReg(static_cast<IR::ScalarReg>(14)));
+	if (ds->family_b) {
+		const auto lane = HalfRateFlatIndex();
+		const auto sy   = ir.BitwiseOr(ir.ShiftLeftLogical(ir.BitwiseAnd(ir.ShiftRightLogical(lane, HalfRateConst(2)), HalfRateConst(1)), HalfRateConst(1)),
+		                               ir.BitwiseAnd(ir.ShiftRightLogical(lane, HalfRateConst(3)), HalfRateConst(1)));
+		const auto py   = ir.IAdd(ir.GetVectorReg(static_cast<IR::VectorReg>(H::kRegOriginY)),
+		                          ir.ShiftLeftLogical(sy, HalfRateConst(1)));
+		ir.SetVectorReg(ry, ir.Select(in_range, py, HalfRateConst(0xffffffffu)));
+	} else {
+		const auto py = ir.GetVectorReg(ry);
+		ir.SetVectorReg(static_cast<IR::VectorReg>(H::kRegOriginY), ir.BitwiseAnd(py, HalfRateConst(~7u)));
+		ir.SetVectorReg(ry, ir.Select(in_range, py, HalfRateConst(0xffffffffu)));
+	}
+}
+
+void Translator::DsLightingReconstruct() {
+	using O = IR::ValueOpcode;
+	const auto* ds = half_rate->ds_lighting;
+	ir.Emit(O::Barrier);
+	ir.SetExec(IR::U1(IR::Value(true)));
+
+	const auto f   = [&](IR::U32 bits) { return ir.BitCastF32(bits); };
+	const auto u2f = [&](IR::U32 v) { return IR::F32(ir.Emit(O::ConvertF32U32, {v})); };
+	const auto add = [&](IR::F32 a, IR::F32 b) { return HalfRateFloatOp(O::FPAdd32, a, b); };
+	const auto sub = [&](IR::F32 a, IR::F32 b) { return HalfRateFloatOp(O::FPSub32, a, b); };
+	const auto mul = [&](IR::F32 a, IR::F32 b) { return HalfRateFloatOp(O::FPMul32, a, b); };
+	const auto rcp = [&](IR::F32 a) { return IR::F32(ir.Emit(O::FPRecip32, {a})); };
+	const auto abs = [&](IR::F32 a) { return IR::F32(ir.Emit(O::FPAbs32, {a})); };
+	const auto one = HalfRateFloat(1.0f);
+	const auto falloff = [&](IR::F32 t) { return rcp(add(one, mul(t, t))); };
+	const auto restore_root = [&]() {
+		ir.SetScalarReg(static_cast<IR::ScalarReg>(0), ir.GetUserData(static_cast<IR::ScalarReg>(0)));
+		ir.SetScalarMaskTag(static_cast<IR::ScalarReg>(0), IR::U1(IR::Value(false)));
+		ir.SetScalarReg(static_cast<IR::ScalarReg>(1), ir.GetUserData(static_cast<IR::ScalarReg>(1)));
+		ir.SetScalarMaskTag(static_cast<IR::ScalarReg>(1), IR::U1(IR::Value(false)));
+	};
+
+	const auto lane       = HalfRateFlatIndex();
+	const auto subtile    = ir.ShiftRightLogical(lane, HalfRateConst(4));
+	const auto subtile_16 = ir.ShiftLeftLogical(subtile, HalfRateConst(4));
+	const auto sx         = ir.BitwiseAnd(lane, HalfRateConst(3));
+	const auto sy         = ir.BitwiseOr(ir.ShiftLeftLogical(ir.BitwiseAnd(ir.ShiftRightLogical(lane, HalfRateConst(2)), HalfRateConst(1)), HalfRateConst(1)),
+	                                     ir.BitwiseAnd(ir.ShiftRightLogical(lane, HalfRateConst(3)), HalfRateConst(1)));
+	const auto bx         = ir.ShiftLeftLogical(sx, HalfRateConst(1));
+	const auto by         = ir.ShiftLeftLogical(sy, HalfRateConst(1));
+	const auto origin_x   = ir.GetVectorReg(static_cast<IR::VectorReg>(H::kRegOriginX));
+	const auto origin_y   = ir.GetVectorReg(static_cast<IR::VectorReg>(H::kRegOriginY));
+	const auto extent_x   = ir.GetVectorReg(static_cast<IR::VectorReg>(H::kRegExtentX));
+	const auto extent_y   = ir.GetVectorReg(static_cast<IR::VectorReg>(H::kRegExtentY));
+	const auto in_range   = ir.INotEqual(ir.GetVectorReg(static_cast<IR::VectorReg>(H::kRegDsInRange)), HalfRateConst(0));
+	const auto rx         = static_cast<IR::VectorReg>(ds->coord_x_reg);
+	const auto ry         = static_cast<IR::VectorReg>(ds->coord_y_reg);
+
+	// Phase 1: evaluate the 3 odd pixels of each 2x2 using joint depth + normal/roughness + albedo
+	// bilateral weights within the same 4x4 subtile, and vote subtile edges into lds_edge_mask.
+	restore_root();
+	TranslateInstruction(half_rate->srt0_load);
+
+	std::array<IR::U1, 3>  odd_lit {};
+	std::array<IR::F32, 3> odd_dr {}, odd_dg {}, odd_db {}, odd_luma {};
+	auto                   lane_edge = IR::U1(IR::Value(false));
+	const std::array<std::pair<uint32_t, uint32_t>, 3> offsets {{{1u, 0u}, {0u, 1u}, {1u, 1u}}};
+	const auto inv4095 = HalfRateFloat(1.0f / 4095.0f);
+	const auto inv255  = HalfRateFloat(1.0f / 255.0f);
+
+	for (uint32_t p = 0; p < 3u; ++p) {
+		const auto [dx_px, dy_px] = offsets[p];
+		const auto tx     = ir.IAdd(bx, HalfRateConst(dx_px));
+		const auto ty     = ir.IAdd(by, HalfRateConst(dy_px));
+		const auto px     = ir.IAdd(origin_x, tx);
+		const auto py     = ir.IAdd(origin_y, ty);
+		const auto inside = ir.LogicalAnd(in_range, ir.LogicalAnd(ir.ULessThan(px, extent_x), ir.ULessThan(py, extent_y)));
+		ir.SetExec(inside);
+		ir.SetVectorReg(rx, px);
+		ir.SetVectorReg(ry, py);
+		TranslateInstruction(half_rate->material_desc);
+		TranslateInstruction(half_rate->material_load);
+		const auto mat = ir.GetVectorReg(static_cast<IR::VectorReg>(ds->mat_reg));
+		const auto lit = ir.LogicalAnd(inside, ir.INotEqual(ir.BitwiseAnd(mat, HalfRateConst(64)), HalfRateConst(0)));
+		odd_lit[p]     = lit;
+
+		ir.SetExec(lit);
+		TranslateInstruction(half_rate->depth_desc);
+		TranslateInstruction(half_rate->depth_load);
+		const auto own_d     = f(ir.GetVectorReg(static_cast<IR::VectorReg>(ds->depth_reg)));
+		const auto own_scale = rcp(HalfRateFloatOp(O::FPMax32, abs(own_d), HalfRateFloat(1e-6f)));
+
+		TranslateInstruction(half_rate->gbuffer_desc);
+		ir.SetVectorReg(static_cast<IR::VectorReg>(ds->gbuf1_layer_reg), HalfRateConst(1));
+		TranslateInstruction(half_rate->gbuffer_load);
+		const auto own_g1 = ir.GetVectorReg(static_cast<IR::VectorReg>(ds->gbuf1_reg));
+		ir.SetVectorReg(static_cast<IR::VectorReg>(ds->gbuf0_layer_reg), HalfRateConst(0));
+		TranslateInstruction(half_rate->gbuffer_load0);
+		const auto own_g0 = ir.GetVectorReg(static_cast<IR::VectorReg>(ds->gbuf0_reg));
+
+		const auto own_nx = mul(u2f(ir.BitwiseAnd(own_g1, HalfRateConst(0xfffu))), inv4095);
+		const auto own_ny = mul(u2f(ir.BitwiseAnd(ir.ShiftRightLogical(own_g1, HalfRateConst(12)), HalfRateConst(0xfffu))), inv4095);
+		const auto own_rg = mul(u2f(ir.ShiftRightLogical(own_g1, HalfRateConst(24))), inv255);
+		const auto own_ar = mul(u2f(ir.BitwiseAnd(own_g0, HalfRateConst(0xffu))), inv255);
+		const auto own_ag = mul(u2f(ir.BitwiseAnd(ir.ShiftRightLogical(own_g0, HalfRateConst(8)), HalfRateConst(0xffu))), inv255);
+		const auto own_ab = mul(u2f(ir.BitwiseAnd(ir.ShiftRightLogical(own_g0, HalfRateConst(16)), HalfRateConst(0xffu))), inv255);
+
+		auto cr       = HalfRateFloat(0.0f);
+		auto cg       = HalfRateFloat(0.0f);
+		auto cb       = HalfRateFloat(0.0f);
+		auto cl       = HalfRateFloat(0.0f);
+		auto weight   = HalfRateFloat(0.0f);
+		auto best_sim = HalfRateFloat(0.0f);
+		auto lum_min  = HalfRateFloat(3.0e38f);
+		auto lum_max  = HalfRateFloat(0.0f);
+
+		const std::vector<uint32_t> xs = dx_px != 0u ? std::vector<uint32_t> {0u, 1u} : std::vector<uint32_t> {0u};
+		const std::vector<uint32_t> ys = dy_px != 0u ? std::vector<uint32_t> {0u, 1u} : std::vector<uint32_t> {0u};
+		for (const uint32_t oy: ys) {
+			for (const uint32_t ox: xs) {
+				const auto nx_i = ir.IAdd(sx, HalfRateConst(ox));
+				const auto ny_i = ir.IAdd(sy, HalfRateConst(oy));
+				const auto in_t = ir.LogicalAnd(ir.ULessThan(nx_i, HalfRateConst(4)), ir.ULessThan(ny_i, HalfRateConst(4)));
+				const auto s_x  = IR::U32(ir.Emit(O::UMin32, {nx_i, HalfRateConst(3)}));
+				const auto s_y  = IR::U32(ir.Emit(O::UMin32, {ny_i, HalfRateConst(3)}));
+				const auto sidx = ir.BitwiseOr(subtile_16, ir.BitwiseOr(ir.ShiftLeftLogical(s_y, HalfRateConst(2)), s_x));
+				const auto vld  = ir.LogicalAnd(in_t, ir.IEqual(HalfRateLoad(Valid, sidx), HalfRateConst(1)));
+
+				const auto s_d  = f(HalfRateLoad(Depth, sidx));
+				const auto dw   = falloff(mul(mul(abs(sub(s_d, own_d)), own_scale), HalfRateFloat(kDepthSharpness)));
+				const auto s_g1 = HalfRateLoad(Gbuffer + 1u, sidx);
+				const auto s_g0 = HalfRateLoad(Gbuffer + 0u, sidx);
+				const auto dnx  = sub(mul(u2f(ir.BitwiseAnd(s_g1, HalfRateConst(0xfffu))), inv4095), own_nx);
+				const auto dny  = sub(mul(u2f(ir.BitwiseAnd(ir.ShiftRightLogical(s_g1, HalfRateConst(12)), HalfRateConst(0xfffu))), inv4095), own_ny);
+				const auto drg  = sub(mul(u2f(ir.ShiftRightLogical(s_g1, HalfRateConst(24))), inv255), own_rg);
+				const auto nw   = falloff(mul(add(add(mul(dnx, dnx), mul(dny, dny)), mul(drg, drg)), HalfRateFloat(40.0f)));
+				const auto dar  = sub(mul(u2f(ir.BitwiseAnd(s_g0, HalfRateConst(0xffu))), inv255), own_ar);
+				const auto dag  = sub(mul(u2f(ir.BitwiseAnd(ir.ShiftRightLogical(s_g0, HalfRateConst(8)), HalfRateConst(0xffu))), inv255), own_ag);
+				const auto dab  = sub(mul(u2f(ir.BitwiseAnd(ir.ShiftRightLogical(s_g0, HalfRateConst(16)), HalfRateConst(0xffu))), inv255), own_ab);
+				const auto aw   = falloff(mul(add(add(mul(dar, dar), mul(dag, dag)), mul(dab, dab)), HalfRateFloat(24.0f)));
+				const auto sim  = mul(mul(dw, nw), aw);
+				const auto w    = IR::F32(ir.Emit(O::SelectF32, {vld, sim, HalfRateFloat(0.0f)}));
+				best_sim        = HalfRateFloatOp(O::FPMax32, best_sim, w);
+
+				const auto sr  = f(HalfRateLoad(Color + 0u, sidx));
+				const auto sg  = f(HalfRateLoad(Color + 1u, sidx));
+				const auto sb  = f(HalfRateLoad(Color + 2u, sidx));
+				const auto lum = add(add(mul(sr, HalfRateFloat(0.2126f)), mul(sg, HalfRateFloat(0.7152f))),
+				                     mul(sb, HalfRateFloat(0.0722f)));
+				lum_min = IR::F32(ir.Emit(O::SelectF32, {vld, HalfRateFloatOp(O::FPMin32, lum_min, lum), lum_min}));
+				lum_max = IR::F32(ir.Emit(O::SelectF32, {vld, HalfRateFloatOp(O::FPMax32, lum_max, lum), lum_max}));
+
+				cr = IR::F32(ir.Emit(O::FPFma32, {w, sr, cr}));
+				cg = IR::F32(ir.Emit(O::FPFma32, {w, sg, cg}));
+				cb = IR::F32(ir.Emit(O::FPFma32, {w, sb, cb}));
+				if (ds->family_b) {
+					cl = IR::F32(ir.Emit(O::FPFma32, {w, f(HalfRateLoad(Luma, sidx)), cl}));
+				}
+				weight = add(weight, w);
+			}
+		}
+		const auto any    = IR::U1(ir.Emit(O::FPOrdGreaterThan32, {weight, HalfRateFloat(0.0f)}));
+		const auto scale  = IR::F32(ir.Emit(O::SelectF32, {any, rcp(HalfRateFloatOp(O::FPMax32, weight, HalfRateFloat(1e-37f))), HalfRateFloat(0.0f)}));
+		odd_dr[p]         = mul(cr, scale);
+		odd_dg[p]         = mul(cg, scale);
+		odd_db[p]         = mul(cb, scale);
+		odd_luma[p]       = mul(cl, scale);
+
+		const auto lum_diff   = sub(lum_max, lum_min);
+		const auto spread     = mul(lum_diff, rcp(HalfRateFloatOp(O::FPMax32, lum_max, HalfRateFloat(0.02f))));
+		const auto has_cand   = IR::U1(ir.Emit(O::FPOrdGreaterThanEqual32, {lum_max, lum_min}));
+		const auto sim_edge   = IR::U1(ir.Emit(O::FPOrdLessThan32, {best_sim, HalfRateFloat(0.35f)}));
+		const auto lum_edge   = ir.LogicalAnd(has_cand,
+		                                      ir.LogicalAnd(IR::U1(ir.Emit(O::FPOrdGreaterThan32, {lum_diff, HalfRateFloat(0.01f)})),
+		                                                    IR::U1(ir.Emit(O::FPOrdGreaterThan32, {spread, HalfRateFloat(0.12f)}))));
+		lane_edge = ir.LogicalOr(lane_edge, ir.LogicalAnd(lit, ir.LogicalOr(sim_edge, lum_edge)));
+	}
+
+	ir.SetExec(IR::U1(IR::Value(true)));
+	ir.Emit(O::SharedAtomicOr32,
+	        {HalfRateConst(half_rate->adaptive_base_bytes), ir.ShiftLeftLogical(HalfRateConst(1), subtile),
+	         ir.LogicalAnd(in_range, lane_edge)},
+	        AddMemoryInfo(LdsWord(), current_pc));
+	ir.Emit(O::Barrier);
+
+	// Phase 2: non-edge subtiles write even + 3 odd pixels; edge subtiles leave target untouched
+	// and append guest_wg so Pass 2 shades them natively at full 8x8 rate.
+	const auto edge_mask = IR::U32(LoadSharedU32(1, HalfRateConst(half_rate->adaptive_base_bytes), LdsWord(), current_pc));
+	const auto is_edge   = ir.INotEqual(ir.BitwiseAnd(edge_mask, ir.ShiftLeftLogical(HalfRateConst(1), subtile)), HalfRateConst(0));
+	const auto non_edge  = ir.LogicalAnd(in_range, ir.LogicalNot(is_edge));
+
+	restore_root();
+	TranslateInstruction(half_rate->srt8_load);
+	TranslateInstruction(half_rate->color_desc);
+	if (ds->family_b) {
+		TranslateInstruction(half_rate->luma_desc);
+	}
+
+	// Store even/even pixel from saved old_rgb + LDS delta_rgb.
+	const auto sidx       = DsLightingSampleIndex();
+	const auto even_valid = ir.LogicalAnd(non_edge, ir.IEqual(HalfRateLoad(Valid, sidx), HalfRateConst(1)));
+	ir.SetExec(even_valid);
+	ir.SetVectorReg(rx, ir.IAdd(origin_x, bx));
+	ir.SetVectorReg(ry, ir.IAdd(origin_y, by));
+	ir.SetVectorReg(static_cast<IR::VectorReg>(0), ir.BitCastU32(add(f(ir.GetVectorReg(static_cast<IR::VectorReg>(H::kRegDsOldR))), f(HalfRateLoad(Color + 0u, sidx)))));
+	ir.SetVectorReg(static_cast<IR::VectorReg>(1), ir.BitCastU32(add(f(ir.GetVectorReg(static_cast<IR::VectorReg>(H::kRegDsOldG))), f(HalfRateLoad(Color + 1u, sidx)))));
+	ir.SetVectorReg(static_cast<IR::VectorReg>(2), ir.BitCastU32(add(f(ir.GetVectorReg(static_cast<IR::VectorReg>(H::kRegDsOldB))), f(HalfRateLoad(Color + 2u, sidx)))));
+	ir.SetVectorReg(static_cast<IR::VectorReg>(3), HalfRateConst(0));
+	TranslateInstruction(half_rate->color_store);
+	if (ds->family_b) {
+		ir.SetVectorReg(static_cast<IR::VectorReg>(ds->luma_reg), HalfRateLoad(Luma, sidx));
+		TranslateInstruction(half_rate->luma_store);
+	}
+
+	// Store 3 odd pixels of each non-edge subtile.
+	for (uint32_t p = 0; p < 3u; ++p) {
+		const auto [dx_px, dy_px] = offsets[p];
+		const auto write_odd      = ir.LogicalAnd(non_edge, odd_lit[p]);
+		ir.SetExec(write_odd);
+		ir.SetVectorReg(rx, ir.IAdd(origin_x, ir.IAdd(bx, HalfRateConst(dx_px))));
+		ir.SetVectorReg(ry, ir.IAdd(origin_y, ir.IAdd(by, HalfRateConst(dy_px))));
+		TranslateInstruction(half_rate->color_load);
+		ir.SetVectorReg(static_cast<IR::VectorReg>(0), ir.BitCastU32(add(f(ir.GetVectorReg(static_cast<IR::VectorReg>(0))), odd_dr[p])));
+		ir.SetVectorReg(static_cast<IR::VectorReg>(1), ir.BitCastU32(add(f(ir.GetVectorReg(static_cast<IR::VectorReg>(1))), odd_dg[p])));
+		ir.SetVectorReg(static_cast<IR::VectorReg>(2), ir.BitCastU32(add(f(ir.GetVectorReg(static_cast<IR::VectorReg>(2))), odd_db[p])));
+		ir.SetVectorReg(static_cast<IR::VectorReg>(3), HalfRateConst(0));
+		TranslateInstruction(half_rate->color_store);
+		if (ds->family_b) {
+			ir.SetVectorReg(static_cast<IR::VectorReg>(ds->luma_reg), ir.BitCastU32(odd_luma[p]));
+			TranslateInstruction(half_rate->luma_store);
+		}
+	}
+
+	// Append edge subtiles (one leader lane per 16-lane subtile) to RetraceBuffer for Pass 2.
+	const auto subtile_lead = ir.IEqual(ir.BitwiseAnd(lane, HalfRateConst(15)), HalfRateConst(0));
+	const auto do_append    = ir.LogicalAnd(in_range, ir.LogicalAnd(is_edge, subtile_lead));
+	ir.SetExec(IR::U1(IR::Value(true)));
+	ir.Emit(O::RetraceAppendU32, {ir.GetVectorReg(static_cast<IR::VectorReg>(H::kRegDsGuestWg)), do_append});
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler::Frontend

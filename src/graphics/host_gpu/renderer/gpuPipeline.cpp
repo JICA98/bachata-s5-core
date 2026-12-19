@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/gpuPipeline.h"
 #include "graphics/guest_gpu/processWatchdog.h"
 
+#include "common/fastTls.h"
 #include "common/logging/log.h"
 #include "common/perfStats.h"
 #include "common/perfWaits.h"
@@ -10,6 +11,7 @@
 #include "graphics/host_gpu/renderer/rpStats.h"
 #include "graphics/host_gpu/renderer/submitStats.h"
 #include "graphics/host_gpu/renderer/uploadStats.h"
+#include "graphics/host_gpu/renderer/ufcPerf.h"
 #include "graphics/host_gpu/renderer/pipeline/walkFan.h"
 #include "kernel/threadPlacement.h"
 
@@ -25,17 +27,25 @@
 #include <cstring>
 #include <memory>
 #include <optional>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 namespace Libs::Graphics::GpuPipeline {
 
 namespace {
 
-thread_local bool t_on_back = false;
+struct OnBackTlsTag {};
+inline bool& OnBackSlot() noexcept {
+	return Common::FastTls::Slot<bool, OnBackTlsTag>::Get();
+}
 
 constexpr size_t kCauses = static_cast<size_t>(DrainCause::Count);
 std::array<std::atomic<uint64_t>, kCauses> g_drains {};
 std::array<std::atomic<uint64_t>, kCauses> g_drain_ns {};
 std::array<std::atomic<uint64_t>, 512>     g_drain_ops {}; // opcode, or 256 + R of a custom NOP
+std::array<std::atomic<uint64_t>, 32>      g_other_drain_tags {};
 
 uint64_t NowNs() {
 	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -69,6 +79,14 @@ void AppendReport(std::string& out, double per_frame) {
 			std::snprintf(part, sizeof(part), " 0x%02x=%.1f", ops[i].second,
 			              static_cast<double>(ops[i].first) * per_frame);
 		}
+		out += part;
+	}
+	const auto cb_emit = g_cs_barriers_emitted.exchange(0, std::memory_order_relaxed);
+	const auto cb_skip = g_cs_barriers_skipped.exchange(0, std::memory_order_relaxed);
+	if (cb_emit || cb_skip) {
+		std::snprintf(part, sizeof(part), " cs_bar=%.1f/%.1f",
+		              static_cast<double>(cb_emit) * per_frame,
+		              static_cast<double>(cb_skip) * per_frame);
 		out += part;
 	}
 	RpStats::Append(out, per_frame);
@@ -177,8 +195,10 @@ void RecordThread::Enqueue(Common::UniqueFunction<void>&& job) {
 			full_wait.emplace(Common::PerfStats::Wait::GpuPipeFull);
 		}
 		++m_full_waiters;
+		m_full_waiters_hint.store(m_full_waiters, std::memory_order_relaxed);
 		m_done.wait(lock, [this] { return m_jobs.size() + m_running < kMaxQueued + 1; });
 		--m_full_waiters;
+		m_full_waiters_hint.store(m_full_waiters, std::memory_order_relaxed);
 	}
 	m_jobs.push_back(std::move(job));
 	m_outstanding.fetch_add(1, std::memory_order_relaxed);
@@ -217,10 +237,6 @@ bool RecordThread::Busy() const {
 	return m_busy;
 }
 
-RecordThread* BackIfCreated() {
-	return Instance().get();
-}
-
 bool RecordThread::Idle() const {
 	// m_jobs.empty() && !m_busy, without the lock (the record thread takes it once per job).
 	return m_outstanding.load(std::memory_order_acquire) == 0;
@@ -228,7 +244,23 @@ bool RecordThread::Idle() const {
 
 void RecordThread::Run(const std::stop_token& stop) {
 	GuestGpu::MarkGpuHelperThread();
-	t_on_back = true;
+#if defined(__linux__)
+	Common::FastTls::RegisterRecordThread(static_cast<uint32_t>(::syscall(SYS_gettid)));
+#else
+	Common::FastTls::RegisterRecordThread(2u);
+#endif
+	OnBackSlot() = true;
+#if defined(__aarch64__)
+	g_back_tp.store(CurrentThreadPointer(), std::memory_order_release);
+#endif
+	struct BackTpGuard {
+		~BackTpGuard() {
+#if defined(__aarch64__)
+			g_back_tp.store(0u, std::memory_order_release);
+#endif
+			Common::FastTls::UnregisterRecordThread();
+		}
+	} back_tp_guard;
 	pthread_setname_np(pthread_self(), "KytyGpuRecord");
 	Kernel::ThreadPlacement::RegisterCurrentThread(Kernel::ThreadPlacement::Role::GpuRecord, "record");
 	Common::PerfStats::SampleThisThreadWallClock(); // --perf-stats wall stacks of both stages
@@ -262,16 +294,24 @@ void RecordThread::Run(const std::stop_token& stop) {
 		if (!batched) {
 			m_done.notify_all(); // a slot is free
 		}
-		for (auto& job: batch) {
+		const size_t batch_size = batch.size();
+		for (size_t bi = 0; bi < batch_size; ++bi) {
+			auto& job = batch[bi];
 			{
 				const Common::PerfStats::ScopedWait busy(Common::PerfStats::Wait::GpuPipeRecord);
 				job();
 			}
 			job = {};
+			const bool is_last = (bi + 1u == batch_size);
+			if (batched && !is_last &&
+			    m_full_waiters_hint.load(std::memory_order_acquire) == 0u) {
+				m_outstanding.fetch_sub(1, std::memory_order_release);
+				continue;
+			}
 			bool wake = !batched;
 			{
 				std::lock_guard lock(m_mutex);
-				--m_running;
+				m_running = static_cast<uint32_t>(batch_size - (bi + 1u));
 				if (m_running == 0) {
 					m_busy = false;
 				}
@@ -292,16 +332,20 @@ RecordThread& Back() {
 	auto& instance = Instance();
 	if (!instance) {
 		instance = std::make_unique<RecordThread>();
+		g_back_created.store(instance.get(), std::memory_order_release);
 	}
 	return *instance;
 }
 
-bool OnBack() {
-	return t_on_back;
+bool OnBackSlow() noexcept {
+	return OnBackSlot();
 }
 
 void DrainForFront(DrainCause cause, uint32_t opcode) {
-	if (t_on_back) {
+	if (__builtin_expect(g_back_created.load(std::memory_order_relaxed) == nullptr, 1)) {
+		return;
+	}
+	if (OnBack()) {
 		return;
 	}
 	auto& instance = Instance();
@@ -314,6 +358,7 @@ void DrainForFront(DrainCause cause, uint32_t opcode) {
 		g_drains[index].fetch_add(1, std::memory_order_relaxed);
 		g_drain_ns[index].fetch_add(NowNs() - start, std::memory_order_relaxed);
 		if (cause == DrainCause::Packet) g_drain_ops[opcode & 0x1ffu].fetch_add(1, std::memory_order_relaxed);
+		if (cause == DrainCause::Other) g_other_drain_tags[opcode & 31u].fetch_add(1, std::memory_order_relaxed);
 	}
 }
 

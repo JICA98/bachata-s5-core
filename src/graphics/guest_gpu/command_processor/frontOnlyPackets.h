@@ -38,9 +38,14 @@ constexpr bool IsAlwaysPipelined(uint32_t opcode, uint32_t r) {
 		case Pm4::IT_INDEX_BUFFER_SIZE:
 		case Pm4::IT_INDEX_TYPE:
 		case Pm4::IT_NUM_INSTANCES:
+		case Pm4::IT_SET_BASE:
 		case Pm4::IT_DRAW_INDEX_2:
 		case Pm4::IT_DRAW_INDEX_OFFSET_2:
 		case Pm4::IT_DRAW_INDEX_AUTO:
+		case Pm4::IT_DRAW_INDIRECT:
+		case Pm4::IT_DRAW_INDEX_INDIRECT:
+		case Pm4::IT_DRAW_INDIRECT_MULTI:
+		case Pm4::IT_DRAW_INDEX_INDIRECT_MULTI:
 		case Pm4::IT_DISPATCH_DIRECT:
 		case Pm4::IT_INDIRECT_BUFFER: return true;
 		default: return false;

@@ -71,10 +71,15 @@ void MemoryTracker::QueueBdaSync(uint64_t vaddr, uint64_t size) {
 	const auto end   = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
 	std::lock_guard lock(m_bda_sync_mutex);
 	m_bda_sync.Add(begin, end - begin);
+	m_has_bda_sync.store(true, std::memory_order_release);
 }
 
 RangeSet MemoryTracker::TakeBdaSync() {
+	if (!m_has_bda_sync.load(std::memory_order_acquire)) {
+		return RangeSet {};
+	}
 	std::lock_guard lock(m_bda_sync_mutex);
+	m_has_bda_sync.store(false, std::memory_order_release);
 	return std::exchange(m_bda_sync, RangeSet {});
 }
 

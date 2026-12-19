@@ -27,11 +27,12 @@ private:
 class ExactMemoAdmission {
 public:
     bool Observe(uint64_t hash) {
-        const auto i = static_cast<unsigned>((hash ^ (hash >> 32u)) & 15u);
-        const uint32_t bit = uint32_t{1} << i;
-        const bool seen = (m_valid & bit) != 0 && m_recent[i] == hash;
+        const auto i = static_cast<unsigned>((hash ^ (hash >> 32u)) & 255u);
+        const uint64_t bit = uint64_t{1} << (i & 63u);
+        auto& word = m_valid[i >> 6u];
+        const bool seen = (word & bit) != 0 && m_recent[i] == hash;
         m_recent[i] = hash;
-        m_valid |= bit;
+        word |= bit;
         return seen;
     }
     // UFC's local exact memo can also avoid collecting one-off keys before
@@ -44,11 +45,11 @@ public:
     bool RequireRepeat(bool local_exact, bool full) const {
         return full || (local_exact && m_cold_local);
     }
-    void Reset() { m_valid = 0; }
+    void Reset() { m_valid.fill(0); }
     void ResetPolicy() { Reset(); m_cold_local = false; }
 private:
-    std::array<uint64_t, 16> m_recent{};
-    uint32_t m_valid = 0;
+    std::array<uint64_t, 256> m_recent{};
+    std::array<uint64_t, 4> m_valid{};
     bool m_cold_local = false;
 };
 

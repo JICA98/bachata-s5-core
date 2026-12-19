@@ -195,13 +195,15 @@ struct ReadRecord {
 class ReadTable {
 public:
     [[nodiscard]] bool Active() const {return m_active!=0;}
-    void Invalidate(uint64_t address,uint64_t bytes) {
-        if(!Active())return;
+    bool Invalidate(uint64_t address,uint64_t bytes) {
+        if(!Active())return false;
+        bool changed=false;
         for(auto& r:m_entries)if(r.writer &&
             (!bytes || bytes>UINT64_MAX-address ||
              (address<r.destination.address+r.destination.bytes && r.destination.address<address+bytes))){
-            r.writer=0;--m_active;
+            r.writer=0;--m_active;changed=true;
         }
+        return changed;
     }
     void RetireMirrors(uint64_t address,uint64_t bytes) {
         if(!Active())return;

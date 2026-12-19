@@ -82,4 +82,19 @@ static_assert(std::is_trivially_copyable_v<ExportFlags>);
 [[nodiscard]] ImageOpcodeInfo   ImageOpcodeInfoOf(ValueOpcode opcode);
 [[nodiscard]] std::string_view  ValueOpcodeName(ValueOpcode opcode);
 
+[[nodiscard]] constexpr bool IsSubgroupReductionOpcode(ValueOpcode opcode) {
+	switch (opcode) {
+		case ValueOpcode::SubgroupUMinU32:
+		case ValueOpcode::SubgroupUMaxU32:
+		case ValueOpcode::SubgroupSMinU32:
+		case ValueOpcode::SubgroupSMaxU32:
+		case ValueOpcode::SubgroupIAddU32:
+		case ValueOpcode::SubgroupBitwiseOrU32:
+		case ValueOpcode::SubgroupBitwiseAndU32:
+		case ValueOpcode::SubgroupFMinF32:
+		case ValueOpcode::SubgroupFMaxF32: return true;
+		default: return false;
+	}
+}
+
 } // namespace Libs::Graphics::ShaderRecompiler::IR

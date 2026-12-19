@@ -49,9 +49,13 @@ bool LaneOpExec(const Inst& inst, Value& exec) {
 
 // Operands whose values in other (possibly dead) lanes the operation can read.
 void CrossLaneSources(const Inst& inst, std::vector<Value>& out) {
+	if (IsSubgroupReductionOpcode(inst.GetOpcode())) {
+		out.push_back(inst.Arg(0));
+		return;
+	}
 	switch (inst.GetOpcode()) {
 		case ValueOpcode::ReadLane: // unless its lane comes from a P ballot: see ActiveLane
-		case ValueOpcode::SubgroupUMinU32: out.push_back(inst.Arg(0)); break;
+			out.push_back(inst.Arg(0)); break;
 		case ValueOpcode::WriteLane: out.push_back(inst.Arg(0)); break; // the other lanes pass through
 		case ValueOpcode::DppMoveU32:
 			if (inst.Flags<DppMoveFlags>().fetch_inactive) out.push_back(inst.Arg(0));

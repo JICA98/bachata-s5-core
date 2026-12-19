@@ -20,6 +20,7 @@
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/emulatorConfig.h"
+#include "common/fastTls.h"
 #include "common/file.h"
 #include "common/logging/log.h"
 #include "common/perfWaits.h"
@@ -591,13 +592,16 @@ struct DrawRenderState {
 	// The renderer serializes draws under its mutex. Reuse this large scratch
 	// (Jetsku U59), rather than value-initializing tens of KB per draw.
 	uint32_t previous_vertex_stages = 0;
+	uint32_t previous_color_count   = RENDER_COLOR_ATTACHMENTS_MAX;
 	void ResetForNextDraw() {
 		depth_info = {};
-		for (auto& target : color_info) target = {};
+		const uint32_t to_clear = std::min<uint32_t>(previous_color_count, RENDER_COLOR_ATTACHMENTS_MAX);
+		for (uint32_t i = 0; i < to_clear; ++i) color_info[i] = {};
 		color_count = 0;
+		previous_color_count = 0;
 		ps_active = true;
 		for (uint32_t stage = 1; stage < previous_vertex_stages; ++stage)
-			vertex_info[stage] = {};
+			vertex_info[stage].ResetActive();
 		previous_vertex_stages = 0;
 		// The shader preparation reconstructs vertex[0], pixel and programs.
 		// Never retain prior indirect guest SGPRs across an ordinary draw.
@@ -606,7 +610,8 @@ struct DrawRenderState {
 };
 
 static DrawRenderState& ReusableDrawRenderState() {
-	static thread_local DrawRenderState state {};
+	struct ReusableDrawStateTag {};
+	auto& state = Common::FastTls::Slot<DrawRenderState, ReusableDrawStateTag>::Get();
 	state.ResetForNextDraw();
 	return state;
 }
@@ -1792,7 +1797,7 @@ static void MonitorDsCompositeLight(RenderContext& context, const PreparedBindin
 		return value != nullptr && value[0] == '1' && value[1] == '\0';
 	}();
 	if (!ds_trace_enabled || !DemonsAdaptiveCapture::Current().ShouldSample(frame)) return;
-	if (Config::GetShaderDumpFolder().filename() != "ds-lighting-dumps") return;
+	if (!Config::IsDsLightingDump()) return;
 	const auto selected = std::ranges::find_if(pixel.images, [](const auto& binding) {
 		return binding.image_id && !binding.placeholder &&
 		       binding.desc.info.data.address == DemonsQueueProbe::CompositeAuxAddress;
@@ -1875,7 +1880,7 @@ static void ProbeDsPostFixedInput(RenderContext& context, const PreparedBindings
 		const auto* v = std::getenv("KYTY_DS_FRAME_TRACE");
 		return v != nullptr && v[0] == '1' && v[1] == '\0';
 	}();
-	if (!enabled || Config::GetShaderDumpFolder().filename() != "ds-lighting-dumps") return;
+	if (!enabled || !Config::IsDsLightingDump()) return;
 	static DemonsRollingProbe::FrameGate baseline;
 	static DemonsRollingProbe::FrameGate event_capture;
 	static uint32_t samples = 0;
@@ -2293,9 +2298,9 @@ static uint64_t VertexBufferDescriptorSize(int binding, const ShaderVertexInputI
 }
 
 struct VertexBufferRange {
-	uint64_t                     base_address  = 0;
-	uint64_t                     requested_end = 0;
-	uint64_t                     acquired_end  = 0;
+	uint64_t                     base_address;
+	uint64_t                     requested_end;
+	uint64_t                     acquired_end;
 	std::pair<Buffer*, uint64_t> binding;
 
 	[[nodiscard]] uint64_t RequestedSize() const { return requested_end - base_address; }
@@ -2304,20 +2309,25 @@ struct VertexBufferRange {
 struct PreparedVertexBuffers {
 	static constexpr uint32_t MaxBuffers = ShaderVertexInputInfo::RES_MAX;
 
-	std::array<vk::Buffer, MaxBuffers>     buffers {};
-	std::array<vk::DeviceSize, MaxBuffers> offsets {};
-	std::array<vk::DeviceSize, MaxBuffers> sizes {};
+	std::array<vk::Buffer, MaxBuffers>     buffers;
+	std::array<vk::DeviceSize, MaxBuffers> offsets;
+	std::array<vk::DeviceSize, MaxBuffers> sizes;
 	uint32_t                               count = 0;
 };
 
-static PreparedVertexBuffers AcquireVertexBuffers(CommandBuffer&               buffer,
-                                                  const ShaderVertexInputInfo& vs_input_info) {
+static void AcquireVertexBuffers(CommandBuffer&               buffer,
+                                 const ShaderVertexInputInfo& vs_input_info,
+                                 PreparedVertexBuffers&       prepared) {
 	EXIT_IF(vs_input_info.buffers_num < 0 ||
 	        vs_input_info.buffers_num > ShaderVertexInputInfo::RES_MAX);
+	if (vs_input_info.buffers_num == 0) {
+		prepared.count = 0;
+		return;
+	}
 
 	// Collect the non-empty guest vertex ranges.
-	std::array<uint64_t, ShaderVertexInputInfo::RES_MAX>          sizes {};
-	std::array<VertexBufferRange, ShaderVertexInputInfo::RES_MAX> ranges {};
+	std::array<uint64_t, ShaderVertexInputInfo::RES_MAX>          sizes;
+	std::array<VertexBufferRange, ShaderVertexInputInfo::RES_MAX> ranges;
 	uint32_t                                                      range_count = 0;
 	for (int i = 0; i < vs_input_info.buffers_num; i++) {
 		const auto& vertex = vs_input_info.buffers[i];
@@ -2330,7 +2340,7 @@ static PreparedVertexBuffers AcquireVertexBuffers(CommandBuffer&               b
 			EXIT("invalid vertex buffer range: addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
 			     vertex.addr, size);
 		}
-		ranges[range_count++] = {vertex.addr, vertex.addr + size};
+		ranges[range_count++] = {vertex.addr, vertex.addr + size, 0, {nullptr, 0}};
 	}
 
 	std::sort(ranges.begin(), ranges.begin() + range_count,
@@ -2339,7 +2349,7 @@ static PreparedVertexBuffers AcquireVertexBuffers(CommandBuffer&               b
 	          });
 
 	// Merge overlapping or touching ranges before acquiring host buffers.
-	std::array<VertexBufferRange, ShaderVertexInputInfo::RES_MAX> merged_ranges {};
+	std::array<VertexBufferRange, ShaderVertexInputInfo::RES_MAX> merged_ranges;
 	uint32_t                                                      merged_count = 0;
 	for (uint32_t i = 0; i < range_count; i++) {
 		const auto& range = ranges[i];
@@ -2349,7 +2359,7 @@ static PreparedVertexBuffers AcquireVertexBuffers(CommandBuffer&               b
 			    std::max(merged_ranges[merged_count - 1].requested_end, range.requested_end);
 			continue;
 		}
-		merged_ranges[merged_count++] = {range.base_address, range.requested_end};
+		merged_ranges[merged_count++] = {range.base_address, range.requested_end, 0, {nullptr, 0}};
 	}
 
 	auto& cache = buffer.GetContext().GetBufferCache();
@@ -2363,7 +2373,6 @@ static PreparedVertexBuffers AcquireVertexBuffers(CommandBuffer&               b
 	}
 
 	// Rebuild slot bindings, offsetting non-empty slots into their acquired merged range.
-	PreparedVertexBuffers prepared;
 	prepared.count         = static_cast<uint32_t>(vs_input_info.buffers_num);
 	vk::Buffer null_buffer = nullptr;
 	for (int i = 0; i < vs_input_info.buffers_num; i++) {
@@ -2375,6 +2384,7 @@ static PreparedVertexBuffers AcquireVertexBuffers(CommandBuffer&               b
 			}
 			prepared.buffers[i] = null_buffer;
 			prepared.offsets[i] = 0;
+			prepared.sizes[i]   = 0;
 			continue;
 		}
 
@@ -2392,8 +2402,6 @@ static PreparedVertexBuffers AcquireVertexBuffers(CommandBuffer&               b
 		prepared.offsets[i] = range->binding.second + vertex.addr - range->base_address;
 		prepared.sizes[i]   = std::min(size, range->acquired_end - vertex.addr);
 	}
-
-	return prepared;
 }
 
 static void SetDrawDebugPhase(CommandBuffer& buffer, uint64_t submit_id, const DrawCallInfo& draw,
@@ -2487,8 +2495,12 @@ static bool ResolvePrimitiveRestart(const CommandBuffer& buffer,
 	return false;
 }
 
-static void RefreshShaders(CommandBuffer& buffer, const DrawCallInfo& draw,
-                           uint32_t color_output_mask, DrawRenderState& state) {
+static void RefreshShadersInto(CommandBuffer& buffer, const DrawCallInfo& draw,
+                               uint32_t color_output_mask, bool ps_active,
+                               PipelineCache::GraphicsPrograms&      programs,
+                               std::array<ShaderVertexInputInfo, 3>& vertex_info,
+                               ShaderPixelInputInfo&                 ps_input_info,
+                               ShaderIndirectDrawInfo&               indirect) {
 	auto& ctx    = buffer.GetRegisters();
 	auto& sh_ctx = buffer.GetShaders();
 
@@ -2496,21 +2508,10 @@ static void RefreshShaders(CommandBuffer& buffer, const DrawCallInfo& draw,
 	const auto& pixel_shader_info  = sh_ctx.GetPs();
 	const auto& shader_regs        = ctx.GetShaderRegisters();
 
-	if (auto* prepared = GpuPipeline::t_prepared_draw; prepared != nullptr) {
-		// KYTY_GPU_PIPELINE: the front walked this draw's SRT from the same registers
-		// (RenderExecutor::PrefetchDraw).
-		EXIT_IF(prepared->color_output_mask != color_output_mask ||
-		        prepared->ps_active != state.ps_active);
-		state.programs      = prepared->programs;
-		state.vertex_info   = prepared->vertex_info;
-		state.ps_input_info = prepared->ps_input_info;
-		state.indirect      = prepared->indirect;
-		return;
-	}
 	// The record thread walks only under KYTY_GPU_FAN (it owns the program cache then).
-	EXIT_IF(GpuPipeline::OnBack() && WalkFan::t_prewalk == nullptr);
-	state.programs      = {};
-	state.ps_input_info = {};
+	EXIT_IF(GpuPipeline::OnBack() && WalkFan::PrewalkSlot() == nullptr);
+	programs      = {};
+	ps_input_info = {};
 	std::array<Prospero::ColorComponentMapping, RENDER_COLOR_ATTACHMENTS_MAX>
 	    target_export_mapping {};
 	for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
@@ -2527,22 +2528,45 @@ static void RefreshShaders(CommandBuffer& buffer, const DrawCallInfo& draw,
 		LogDrawPhase(draw.Name(), "GetGraphicsPrograms");
 	}
 	PipelineProbe::BeginItem();
-	state.programs = pipeline_cache.GetGraphicsPrograms(
+	programs = pipeline_cache.GetGraphicsPrograms(
 	    vertex_shader_info, pixel_shader_info, shader_regs, ctx, buffer.GetUserConfig(),
-	    target_export_mapping, state.ps_active, state.vertex_info, state.ps_input_info,
-	    state.indirect);
-	if (state.programs.ready && Common::PerfStats::Enabled()) {
+	    target_export_mapping, ps_active, vertex_info, ps_input_info, indirect);
+	if (programs.ready && Common::PerfStats::Enabled()) {
 		bool   dma   = false;
 		size_t bytes = 0;
 		const auto note = [&](const ShaderStageRuntime& stage) {
 			if (stage.program != nullptr) dma = dma || stage.program->has_address_writes;
 			bytes += PipelineProbe::ResourceBytes(stage.resources);
 		};
-		for (uint32_t i = 0; i < state.programs.VertexStageCount(); i++) note(state.vertex_info[i].stage);
-		if (state.ps_active) note(state.ps_input_info.stage);
+		for (uint32_t i = 0; i < programs.VertexStageCount(); i++) note(vertex_info[i].stage);
+		if (ps_active) note(ps_input_info.stage);
 		if (dma) PipelineProbe::MarkDmaWriter();
 		PipelineProbe::AddResourceBytes(bytes);
 	}
+}
+
+static void RefreshShaders(CommandBuffer& buffer, const DrawCallInfo& draw,
+                           uint32_t color_output_mask, DrawRenderState& state) {
+	if (auto* prepared = GpuPipeline::CurrentPreparedDraw(); prepared != nullptr) {
+		// KYTY_GPU_PIPELINE: the front walked this draw's SRT from the same registers
+		// (RenderExecutor::PrefetchDraw). Copy only active vertex stages and active slots.
+		EXIT_IF(prepared->color_output_mask != color_output_mask ||
+		        prepared->ps_active != state.ps_active);
+		state.programs = prepared->programs;
+		const uint32_t vstages = std::min<uint32_t>(3u, std::max<uint32_t>(1u, prepared->programs.VertexStageCount()));
+		for (uint32_t i = 0; i < vstages; ++i) {
+			state.vertex_info[i].CopyActiveFrom(prepared->vertex_info[i]);
+		}
+		if (state.ps_active) {
+			state.ps_input_info.CopyActiveFrom(prepared->ps_input_info);
+		} else {
+			state.ps_input_info.stage = {};
+		}
+		state.indirect = prepared->indirect;
+		return;
+	}
+	RefreshShadersInto(buffer, draw, color_output_mask, state.ps_active, state.programs,
+	                   state.vertex_info, state.ps_input_info, state.indirect);
 }
 
 // KYTY_GPU_PIPELINE front: the SRT walk of a DrawIndex / DrawAuto from the live registers, or
@@ -2580,19 +2604,15 @@ GpuPipeline::Prefetch RenderExecutor::PrefetchDraw(CommandBuffer& buffer, bool i
 	                         count, instance_count, 0};
 	const auto& shader_regs  = hw.GetShaderRegisters();
 	out.color_output_mask    = DrawColorOutputMask(hw);
-	DrawRenderState state {};
-	state.ps_active = buffer.GetShaders().GetPs().ps_regs.data_addr != 0 &&
-	                  (out.color_output_mask != 0 ||
-	                   PixelShaderHasDepthOrCoverageSideEffects(shader_regs));
-	if(DemonsPcRenderParity::Enabled()) state.ps_active=DemonsPcRenderParity::PixelActive(
+	out.indirect             = {};
+	out.ps_active = buffer.GetShaders().GetPs().ps_regs.data_addr != 0 &&
+	                (out.color_output_mask != 0 ||
+	                 PixelShaderHasDepthOrCoverageSideEffects(shader_regs));
+	if(DemonsPcRenderParity::Enabled()) out.ps_active=DemonsPcRenderParity::PixelActive(
 	    buffer.GetShaders().GetPs().ps_regs.data_addr!=0,hw.GetRenderTargetMask(),
 	    shader_regs.m_cbShaderMask,PixelShaderHasDepthOrCoverageSideEffects(shader_regs));
-	RefreshShaders(buffer, draw, out.color_output_mask, state);
-	out.ps_active     = state.ps_active;
-	out.programs      = state.programs;
-	out.vertex_info   = state.vertex_info;
-	out.ps_input_info = state.ps_input_info;
-	out.indirect      = state.indirect;
+	RefreshShadersInto(buffer, draw, out.color_output_mask, out.ps_active, out.programs,
+	                   out.vertex_info, out.ps_input_info, out.indirect);
 	if (out.programs.ready) {
 		out.OwnResources();
 	}
@@ -2664,6 +2684,7 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 		if ((mrt_mask & (1u << slot)) != 0) {
 			ResolveRenderColorTarget(buffer, state.color_info[state.color_count],
 			                         render_target_slice_offset, slot);
+			state.previous_color_count = std::max(state.previous_color_count, state.color_count + 1u);
 			if (state.color_info[state.color_count].image_id) {
 				state.color_count++;
 			}
@@ -3037,7 +3058,7 @@ static void TraceDsMaterialDrawPopulation(const DrawCallInfo& draw,
 		const auto* env = std::getenv("KYTY_DS_FRAME_TRACE");
 		return env && env[0] == '1' && env[1] == '\0';
 	}();
-	if (!enabled || Config::GetShaderDumpFolder().filename() != "ds-lighting-dumps") return;
+	if (!enabled || !Config::IsDsLightingDump()) return;
 	struct Counts {
 		uint32_t draws = 0, indirect = 0, equal = 0;
 		uint64_t indices = 0;
@@ -3109,25 +3130,474 @@ static void TraceDsMaterialDrawPopulation(const DrawCallInfo& draw,
 }
 
 
+bool RenderExecutor::AnyDrawDiagnosticsEnabled(const DrawRenderState& state) const {
+	static const bool env_diag = [] {
+		const auto is_one = [](const char* name) {
+			const char* v = std::getenv(name);
+			return v != nullptr && v[0] == '1' && v[1] == '\0';
+		};
+		return is_one("KYTY_DS_FRAME_TRACE") || is_one("KYTY_DS_COLOR_PROBE") ||
+		       is_one("KYTY_DS_COLOR_PROBE_TARGETED") || is_one("KYTY_DS_UI_TRACE") ||
+		       (!DemonsPcRenderParity::Enabled() && is_one("KYTY_DS_PER_FACE_BIAS"));
+	}();
+	if (__builtin_expect(env_diag, 0)) {
+		return true;
+	}
+	if (__builtin_expect(DemonsPrelightTrace::Enabled() || Config::IsDsLightingDump(), 0)) {
+		return true;
+	}
+	if (__builtin_expect(DemonsP8Capture::available.load(std::memory_order_relaxed) ||
+	                         DemonsP8Capture::count_control_frame >= 0,
+	                     0)) {
+		return true;
+	}
+	if (__builtin_expect(m_ds_queue_captures.back().light_output_sampled, 0)) {
+		return true;
+	}
+	const auto* vs = state.vertex_info[0].stage.program;
+	return __builtin_expect(vs != nullptr && vs->ds_light_math_variant != 0, 0);
+}
+
 void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buffer,
                                          const DrawCallInfo& draw, DrawRenderState& state,
                                          vk::PrimitiveTopology topology, const DrawEmitInfo& emit,
                                          const DrawIndexBufferSource& index_source,
-	                                     bool primitive_restart_enable,
-	                                     const IndirectDrawArgs* indirect) {
+                                         bool primitive_restart_enable,
+                                         const IndirectDrawArgs* indirect) {
+	if (__builtin_expect(!AnyDrawDiagnosticsEnabled(state), 1)) {
+		ExecutePreparedDrawFast(submit_id, buffer, draw, state, topology, emit, index_source,
+		                        primitive_restart_enable, indirect);
+		return;
+	}
+	ExecutePreparedDrawDiagnostic(submit_id, buffer, draw, state, topology, emit, index_source,
+	                              primitive_restart_enable, indirect);
+}
+
+void RenderExecutor::ExecutePreparedDrawFast(uint64_t submit_id, CommandBuffer& buffer,
+                                             const DrawCallInfo& draw, DrawRenderState& state,
+                                             vk::PrimitiveTopology topology,
+                                             const DrawEmitInfo& emit,
+                                             const DrawIndexBufferSource& index_source,
+                                             bool primitive_restart_enable,
+                                             const IndirectDrawArgs* indirect) {
+	const PipelineProbe::ScopedRecordPhase record_phase;
+	auto& ucfg = buffer.GetUserConfig();
+	if (CopyDepthToColor(buffer, draw, emit, state)) {
+		return;
+	}
+	const auto vertex_stages =
+	    std::span {state.vertex_info.data(), state.programs.VertexStageCount()};
+	const bool mesh_active = state.vertex_info[0].stage.program->stage == ShaderType::Mesh;
+	const bool mesh_emulated =
+	    mesh_active && state.vertex_info[0].stage.program->info.mesh_emulation;
+	const bool mesh_native_indirect = mesh_active && !mesh_emulated && indirect != nullptr;
+	uint32_t   mesh_groups          = 0;
+	if (mesh_active) {
+		const auto& mesh = state.vertex_info[0].mesh;
+		EXIT_NOT_IMPLEMENTED(mesh.fast_launch && (draw.IsIndexed() || primitive_restart_enable));
+		static std::atomic_bool restart_warned = false;
+		if (primitive_restart_enable && !restart_warned.exchange(true, std::memory_order_relaxed)) {
+			std::printf("Warning: primitive restart is not implemented for mesh shaders; "
+			            "continuing draw (primitive=%u indexed=%u)\n",
+			            static_cast<uint32_t>(ucfg.GetPrimType()), draw.IsIndexed());
+		}
+		if (mesh.primitives_per_group == 0) {
+			EXIT("unsupported mesh draw: primitive=%u indexed=%u restart=%u\n",
+			     static_cast<uint32_t>(ucfg.GetPrimType()), draw.IsIndexed(),
+			     primitive_restart_enable);
+		}
+		const auto primitives =
+		    indirect != nullptr ? 1u : mesh.InputPrimitiveCount(draw.index_count);
+		if (primitives == 0 || draw.instance_count == 0) {
+			return;
+		}
+		mesh_groups        = (primitives - 1u) / mesh.primitives_per_group + 1u;
+		const auto& limits = m_context.GetGraphics().mesh_shader_properties;
+		if (indirect != nullptr) {
+			EXIT_IF((!mesh_emulated && !state.indirect.native_mesh) || mesh.fast_launch ||
+			        !draw.IsIndexed());
+		} else if (mesh_emulated) {
+			const auto& compute = m_context.GetGraphics().GetPhysicalDeviceProperties().limits;
+			if (mesh_groups > compute.maxComputeWorkGroupCount[0] ||
+			    draw.instance_count > compute.maxComputeWorkGroupCount[1]) {
+				EXIT("mesh emulation: draw exceeds host compute workgroup counts: %ux%u\n",
+				     mesh_groups, draw.instance_count);
+			}
+		} else if (mesh_groups > limits.maxMeshWorkGroupCount[0] ||
+		           draw.instance_count > limits.maxMeshWorkGroupCount[1] ||
+		           static_cast<uint64_t>(mesh_groups) * draw.instance_count >
+		               limits.maxMeshWorkGroupTotalCount) {
+			EXIT("mesh draw exceeds host workgroup limits: %ux%u\n", mesh_groups,
+			     draw.instance_count);
+		}
+	}
+
+	if (mesh_active && draw.IsIndexed()) {
+		(void)m_context.GetBufferCache().FindBuffer(
+		    index_source.address, indirect != nullptr
+		                              ? index_source.size
+		                              : static_cast<uint64_t>(draw.index_count) *
+		                                    index_source.guest_element_size);
+	}
+	if (indirect != nullptr) {
+		auto& cache = m_context.GetBufferCache();
+		(void)cache.FindBuffer(indirect->args_addr, IndirectDrawFixup::GuestRecordsSize(*indirect));
+		if (indirect->count_addr != 0) {
+			(void)cache.FindBuffer(indirect->count_addr, sizeof(uint32_t));
+		}
+	}
+	LogDrawPhase(draw.Name(), "PrepareBindings");
+	auto&                            bindings = m_graphics_bindings;
+	std::array<PreparedBindings*, 4> descriptor_stages;
+	uint32_t                         stage_count = 0;
+	for (uint32_t i = 0; i < vertex_stages.size(); i++) {
+		PrepareBindings(state.vertex_info[i].stage, bindings.vertex[i]);
+		descriptor_stages[stage_count++] = &bindings.vertex[i];
+	}
+	if (state.ps_active) {
+		if (!bindings.pixel) bindings.pixel.emplace();
+		PrepareBindings(state.ps_input_info.stage, *bindings.pixel);
+		descriptor_stages[stage_count++] = &*bindings.pixel;
+	}
+	const auto stages = std::span {descriptor_stages.data(), stage_count};
+	PrepareGraphicsBindings(stages, std::span {state.color_info, state.color_count});
+	PreparedVertexBuffers vertex_bindings;
+	PreparedIndexBuffer   index_binding;
+	if (!mesh_active) {
+		LogDrawPhase(draw.Name(), "PrepareVertexBuffers");
+		AcquireVertexBuffers(buffer, state.vertex_info[0], vertex_bindings);
+		index_binding = PrepareIndexBuffer(buffer, index_source);
+	}
+	IndirectDrawFixup::Sources indirect_sources;
+	if (indirect != nullptr) {
+		indirect_sources = GetIndirectDrawFixup().AcquireSources(*indirect);
+	}
+	if (RebindAfterJoinEnabled()) {
+		auto& cache = m_context.GetBufferCache();
+		for (uint32_t pass = 0; pass < 4 && cache.UnregisterEpoch() != m_rebind_epoch; ++pass) {
+			NoteRebindAfterJoin("draw", draw.Name());
+			m_rebind_epoch = cache.UnregisterEpoch();
+			for (auto* stage: stages) RebindBuffers(*stage);
+			if (!mesh_active) {
+				AcquireVertexBuffers(buffer, state.vertex_info[0], vertex_bindings);
+				index_binding = PrepareIndexBuffer(buffer, index_source);
+			}
+			if (indirect != nullptr) {
+				indirect_sources = GetIndirectDrawFixup().AcquireSources(*indirect);
+			}
+		}
+	}
+	if (draw.IsIndexed()) {
+		LogDrawPhase(draw.Name(), "CreatePipeline");
+	}
+	auto* pipeline_ptr = m_context.GetPipelineCache().GetGraphicsPipeline(
+	    std::span {state.color_info, state.color_count}, state.depth_info, vertex_stages, buffer,
+	    state.ps_active ? &state.ps_input_info : nullptr,
+	    mesh_emulated ? vk::PrimitiveTopology::eTriangleList : topology,
+	    mesh_emulated ? false : primitive_restart_enable, state.programs);
+	if (pipeline_ptr != nullptr && mesh_emulated &&
+	    m_context.GetPipelineCache().TryGetMeshEmulationPipeline(
+	        state.vertex_info[0], state.programs.vertex[0]) == nullptr) {
+		pipeline_ptr = nullptr;
+	}
+	if (pipeline_ptr == nullptr) {
+		Common::PerfStats::CountSkippedDraw();
+		return;
+	}
+	if (SkipDrawForLiveKnobs(state, vertex_stages)) {
+		return;
+	}
+	auto& pipeline = *pipeline_ptr;
+
+	vk::ImageAspectFlags feedback_aspects;
+	const auto rendering = AcquireRenderTargets(buffer, state.color_info, state.color_count,
+	                                            state.depth_info, feedback_aspects, stages);
+
+	SetDrawDebugPhase(buffer, submit_id, draw, draw.IsIndexed() ? 0x100u : 0x200u);
+	if (state.ps_active && !draw.IsIndexed()) {
+		SetDrawDebugPhase(buffer, submit_id, draw, 0x300u);
+	}
+	const std::array<uint32_t, ShaderRecompiler::IR::PushData::MeshDrawDwordCount> mesh_draw_data {
+	    draw.index_count,
+	    draw.IsIndexed() ? static_cast<uint32_t>(emit.vertex_offset) : emit.first_vertex,
+	    emit.first_instance, index_source.guest_element_size,
+	    static_cast<uint32_t>(index_source.address),
+	    static_cast<uint32_t>(index_source.address >> 32u)};
+
+	IndirectDrawFixup::Records     indirect_records;
+	IndirectDrawFixup::MeshRecords native_mesh_records;
+	if (mesh_native_indirect) {
+		const auto& mesh    = state.vertex_info[0].mesh;
+		native_mesh_records = m_indirect_fixup->RecordNativeMesh(
+		    buffer, *indirect, indirect_sources, mesh.InputPrimitiveSize(),
+		    mesh.InputPrimitiveStep(), mesh.primitives_per_group);
+	}
+	if (indirect != nullptr && !mesh_active) {
+		static const bool ds_direct_indirect = [] {
+			const char* v = std::getenv("KYTY_DS_DIRECT_INDIRECT");
+			return v != nullptr && v[0] == '1' && v[1] == '\0';
+		}();
+		const uint32_t min_stride = indirect->indexed ? 20u : 16u;
+		const bool can_direct =
+		    ds_direct_indirect && !mesh_emulated && indirect_sources.args_buffer != nullptr &&
+		    indirect->stride >= min_stride &&
+		    (indirect->count_addr == 0 ||
+		     (indirect_sources.count_buffer != nullptr &&
+		      m_context.GetGraphics().optional_features.draw_indirect_count));
+		if (can_direct) {
+			static std::atomic<uint64_t> direct_count {0};
+			if (direct_count.fetch_add(1u, std::memory_order_relaxed) == 0u) {
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "[DS_DIRECT_INDIRECT] enabled=1 draw_indirect_count={}\n",
+				    m_context.GetGraphics().optional_features.draw_indirect_count ? 1 : 0));
+			}
+			if (buffer.IndirectArgsDirty()) {
+				if (buffer.IsRendering()) {
+					buffer.EndRendering(PassEnd::Compute);
+				}
+				vk::MemoryBarrier barrier {};
+				barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite |
+				                        vk::AccessFlagBits::eTransferWrite |
+				                        vk::AccessFlagBits::eColorAttachmentWrite |
+				                        vk::AccessFlagBits::eDepthStencilAttachmentWrite;
+				barrier.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead;
+				buffer.Handle().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+				                                vk::PipelineStageFlagBits::eDrawIndirect, {}, 1,
+				                                &barrier, 0, nullptr, 0, nullptr);
+				(void)buffer.ConsumeIndirectArgsDirty();
+			}
+			indirect_records = {.buffer       = indirect_sources.args_buffer,
+			                    .offset       = indirect_sources.args_offset,
+			                    .stride       = indirect->stride,
+			                    .count        = indirect->max_count,
+			                    .count_buffer = indirect_sources.count_buffer,
+			                    .count_offset = indirect_sources.count_offset};
+		} else {
+			const auto* vertex_program = state.vertex_info[0].stage.program;
+			indirect_records           = m_indirect_fixup->Record(
+                buffer, *indirect, indirect_sources,
+                vertex_program ? vertex_program->shader_hash : 0);
+		}
+	}
+	if (indirect != nullptr && Common::PerfStats::Enabled()) {
+		LogIndirectDrawSample(state, *indirect);
+	}
+
+	EmulatedMeshDraw emulated_mesh;
+	if (mesh_emulated && indirect != nullptr) {
+		emulated_mesh = DispatchEmulatedMeshIndirect(buffer, state.vertex_info[0],
+		                                             state.programs.vertex[0], bindings.vertex[0],
+		                                             *indirect, indirect_sources);
+		PrepareBindingWrites(buffer, vk::PipelineBindPoint::eGraphics, pipeline, stages.subspan(1));
+	} else if (mesh_emulated) {
+		emulated_mesh = DispatchEmulatedMesh(buffer, state.vertex_info[0], state.programs.vertex[0],
+		                                     bindings.vertex[0], mesh_draw_data, mesh_groups,
+		                                     draw.instance_count);
+		PrepareBindingWrites(buffer, vk::PipelineBindPoint::eGraphics, pipeline, stages.subspan(1));
+	} else {
+		PrepareBindingWrites(buffer, vk::PipelineBindPoint::eGraphics, pipeline, stages);
+	}
+	if (mesh_emulated &&
+	    LiveKnobs::SkipMeshDraw(state.vertex_info[0].stage.program->shader_hash)) {
+		return;
+	}
+
+	vk::PipelineStageFlags shader_write_stages = {};
+	for (const auto& stage: vertex_stages) {
+		if (HasShaderBufferWrites(stage.stage)) {
+			shader_write_stages |= ShaderPipelineStages(NativeShaderStage(*stage.stage.program));
+		}
+	}
+	if (state.ps_active && HasShaderBufferWrites(state.ps_input_info.stage)) {
+		shader_write_stages |= vk::PipelineStageFlagBits::eFragmentShader;
+	}
+	if (shader_write_stages) {
+		m_context.GetCommandScheduler().EndRendering(PassEnd::ShaderWrite);
+		ShaderWriteHazardBarrier(buffer.Handle(), shader_write_stages);
+	}
+
+	LogDrawPhase(draw.Name(), "BeginRendering");
+	if (!draw.IsIndexed()) {
+		SetDrawDebugPhase(buffer, submit_id, draw, 0x400u);
+	}
+	m_context.GetCommandScheduler().BeginRendering(rendering);
+	MarkPassImages(buffer, mesh_emulated ? stages.subspan(1) : stages,
+	               std::span {state.color_info, state.color_count}, state.depth_info);
+	const auto vk_buffer = buffer.PassHandle();
+	auto&      shadow    = buffer.StateShadow();
+	shadow.BeginDraw(vk_buffer, buffer.PassSerial(), pipeline.pipeline_layout,
+	                 RecordShadow::Mask());
+	if (!mesh_active) {
+		CommitVertexBuffers(shadow, vk_buffer, vertex_bindings);
+	}
+	if (mesh_emulated) {
+		RecordBindings(vk_buffer, vk::PipelineBindPoint::eGraphics, pipeline, &shadow);
+		shadow.BindIndexBuffer(vk_buffer, emulated_mesh.index_buffer, emulated_mesh.index_offset,
+		                       vk::IndexType::eUint32);
+		const uint32_t vertex_data[] {
+		    static_cast<uint32_t>(emulated_mesh.vertex_address),
+		    static_cast<uint32_t>(emulated_mesh.vertex_address >> 32u), emulated_mesh.vertex_count,
+		    static_cast<uint32_t>(emulated_mesh.out_of_range_counter),
+		    static_cast<uint32_t>(emulated_mesh.out_of_range_counter >> 32u)};
+		static_assert(sizeof(vertex_data) <=
+		              ShaderRecompiler::IR::PushData::MeshEmulationDrawDwordCount *
+		                  sizeof(uint32_t));
+		shadow.PushConstants(vk_buffer, pipeline.pipeline_layout, pipeline.push_constant_stages,
+		                     sizeof(vertex_data), vertex_data);
+	} else {
+		RecordBindings(vk_buffer, vk::PipelineBindPoint::eGraphics, pipeline, &shadow);
+		if (!mesh_active) {
+			CommitIndexBuffer(shadow, vk_buffer, index_binding);
+		}
+		const auto draw_dwords = ShaderRecompiler::IR::PushData::GraphicsDrawDwords(
+		    mesh_active, state.ps_input_info.object_primitive_id);
+		if (draw_dwords != 0) {
+			auto draw_data = mesh_draw_data;
+			if (mesh_native_indirect) {
+				draw_data    = {};
+				draw_data[0] = static_cast<uint32_t>(native_mesh_records.record);
+				draw_data[1] = static_cast<uint32_t>(native_mesh_records.record >> 32u);
+			} else if (!mesh_active) {
+				draw_data    = {};
+				draw_data[0] = buffer.GetUserConfig().GetObjectId();
+			}
+			shadow.PushConstants(vk_buffer, pipeline.pipeline_layout, pipeline.push_constant_stages,
+			                     draw_dwords * sizeof(uint32_t), draw_data.data());
+		}
+	}
+
+	auto& dynamic_state = m_context.GetCommandScheduler().GetDynamicState();
+	UpdateGraphicsDynamicState(buffer, dynamic_state, vertex_stages.back(),
+	                           state.ps_active && state.ps_input_info.stage.program
+	                               ? state.ps_input_info.stage.program->shader_hash
+	                               : 0,
+	                           state.depth_info, rendering);
+	dynamic_state.SetAttachmentFeedbackLoopAspects(feedback_aspects);
+	dynamic_state.Commit(m_context.GetGraphics(), vk_buffer);
+
+	buffer.BindGraphicsPipeline(pipeline.pipeline);
+	if (!draw.IsIndexed()) {
+		SetDrawDebugPhase(buffer, submit_id, draw, 0x500u);
+	}
+	Common::PerfStats::Count(Common::PerfStats::Counter::Draws);
+	m_context.GetCommandScheduler().NoteWork();
+	if (Common::PerfStats::Enabled() || m_context.GetCommandScheduler().Timer().Enabled()) {
+		const auto&    named  = state.ps_active ? state.ps_input_info.stage : state.vertex_info[0].stage;
+		const auto*    vertex = state.vertex_info[0].stage.program;
+		const uint64_t indices =
+		    mesh_emulated ? uint64_t {emulated_mesh.index_count}
+		                  : uint64_t {draw.index_count} * draw.instance_count;
+		buffer.NotePassDraw(named.program ? named.program->shader_hash : 0, indices,
+		                    vertex ? vertex->shader_hash : 0);
+	}
+	if (Common::PerfStats::Enabled()) {
+		const auto& named = state.ps_active ? state.ps_input_info.stage : state.vertex_info[0].stage;
+		static const std::vector<std::string> draw_log = [] {
+			const char* spec = std::getenv("KYTY_DRAW_LOG");
+			return spec != nullptr ? PipelineStats::ParseSpec(spec) : std::vector<std::string> {};
+		}();
+		static uint32_t sampled = 0;
+		if (!draw_log.empty() && named.program != nullptr &&
+		    PipelineStats::Matches(draw_log, named.program->shader_hash) && sampled++ % 8u == 0u &&
+		    sampled / 8u < 400u) {
+			char line[256];
+			std::snprintf(
+			    line, sizeof(line),
+			    "[perf-draw] hash=0x%016" PRIx64 " vs=0x%016" PRIx64
+			    " %s count=%u instances=%u prim=%u indirect=%d mesh=%d/%d gs=%d %ux%u",
+			    named.program != nullptr ? named.program->shader_hash : 0,
+			    state.vertex_info[0].stage.program != nullptr
+			        ? state.vertex_info[0].stage.program->shader_hash
+			        : 0,
+			    draw.Name(), draw.index_count, draw.instance_count,
+			    static_cast<uint32_t>(ucfg.GetPrimType()), indirect != nullptr ? 1 : 0,
+			    mesh_emulated ? 1 : 0, mesh_active ? 1 : 0,
+			    state.ps_active && state.ps_input_info.stage.program != nullptr &&
+			            state.ps_input_info.stage.program->info.barycentric_emulation.enabled
+			        ? 1
+			        : 0,
+			    rendering.width, rendering.height);
+			Common::PerfStats::EmitLine(line);
+		}
+	}
+	const bool draw_marks = Common::PerfStats::Enabled() && LiveKnobs::DrawMarks();
+	if (draw_marks) {
+		buffer.MarkGpu("misc");
+	}
+	const auto* label_vs = vertex_stages.empty() ? nullptr : vertex_stages.front().stage.program;
+	const auto* label_ps = state.ps_active ? state.ps_input_info.stage.program : nullptr;
+	{
+		const ScopedDebugLabel draw_label(vk_buffer, mesh_emulated ? "draw-mesh" : "draw",
+		                                  label_vs != nullptr ? label_vs->shader_hash : 0,
+		                                  label_ps != nullptr ? label_ps->shader_hash : 0);
+		if (buffer.CrashCaptureEnabled()) {
+			buffer.RecordCrashOp(
+			    {submit_id, label_vs ? label_vs->shader_hash : 0,
+			     label_ps ? label_ps->shader_hash : 0,
+			     indirect ? indirect->args_addr : index_source.address,
+			     AstroCrashEvidence::Kind::Draw, draw.index_count, draw.instance_count,
+			     static_cast<uint32_t>(topology), mesh_emulated ? 2u : mesh_active ? 1u : 0u});
+		}
+		if (mesh_emulated && indirect != nullptr) {
+			vk_buffer.drawIndexedIndirect(emulated_mesh.draw_buffer, emulated_mesh.draw_offset, 1,
+			                              5 * sizeof(uint32_t));
+		} else if (mesh_native_indirect) {
+			vk_buffer.drawMeshTasksIndirectEXT(native_mesh_records.buffer,
+			                                   native_mesh_records.dispatch_offset, 1,
+			                                   3 * sizeof(uint32_t));
+		} else if (indirect != nullptr) {
+			m_indirect_fixup->Draw(vk_buffer, indirect_records, indirect->indexed);
+		} else if (mesh_emulated) {
+			vk_buffer.drawIndexed(emulated_mesh.index_count, 1, 0, 0, 0);
+		} else if (mesh_active) {
+			vk_buffer.drawMeshTasksEXT(mesh_groups, draw.instance_count, 1);
+		} else {
+			EmitDrawPrimitives(ucfg, vk_buffer, draw, emit);
+		}
+	}
+
+	if (draw_marks) {
+		MarkDrawForLiveKnobs(buffer, state, vertex_stages, rendering, mesh_emulated,
+		                     mesh_emulated ? uint64_t {emulated_mesh.index_count}
+		                                   : uint64_t {draw.index_count} * draw.instance_count);
+	}
+	if (!draw.IsIndexed()) {
+		SetDrawDebugPhase(buffer, submit_id, draw, 0x600u);
+	}
+	if (shader_write_stages) {
+		m_context.GetCommandScheduler().EndRendering(PassEnd::ShaderWrite);
+		ShaderWriteBarrier(buffer.Handle(), shader_write_stages);
+	}
+	LogDrawPhase(draw.Name(), "DrawComplete");
+	if (!draw.IsIndexed()) {
+		SetDrawDebugPhase(buffer, submit_id, draw, 0x700u);
+	}
+}
+
+void RenderExecutor::ExecutePreparedDrawDiagnostic(uint64_t submit_id, CommandBuffer& buffer,
+                                                   const DrawCallInfo& draw,
+                                                   DrawRenderState& state,
+                                                   vk::PrimitiveTopology topology,
+                                                   const DrawEmitInfo& emit,
+                                                   const DrawIndexBufferSource& index_source,
+                                                   bool primitive_restart_enable,
+                                                   const IndirectDrawArgs* indirect) {
 	const PipelineProbe::ScopedRecordPhase record_phase;
     using namespace DemonsPrelightTrace;
     const bool root_trace=DemonsPrelightTrace::Enabled();
     const auto root_frame=m_context.GetGpu().GetFrameNum();
     const auto root_colors=std::span{state.color_info,state.color_count};
-    const auto root_target=std::ranges::find_if(root_colors,[](const auto& c){
-        return c.image_id && c.desc.info.data.address==DemonsQueueProbe::GBufferAddress &&
-               c.desc.view_info.base_layer==0 && c.desc.view_info.base_level==0;
-    });
-    const bool root_depth=state.depth_info.image_id && state.depth_info.desc.info.data.address==DemonsDominantGeometry::DepthAddress;
+    const auto root_target=__builtin_expect(root_trace, 0)
+        ? std::ranges::find_if(root_colors,[](const auto& c){
+            return c.image_id && c.desc.info.data.address==DemonsQueueProbe::GBufferAddress &&
+                   c.desc.view_info.base_layer==0 && c.desc.view_info.base_level==0;
+        })
+        : root_colors.end();
+    const bool root_depth=__builtin_expect(root_trace, 0) && state.depth_info.image_id &&
+        state.depth_info.desc.info.data.address==DemonsDominantGeometry::DepthAddress;
     uint64_t root_draw=0;
-    const auto* root_vs=state.vertex_info[0].stage.program;
-    const auto* root_ps=state.ps_active?state.ps_input_info.stage.program:nullptr;
+    const auto* root_vs=__builtin_expect(root_trace, 0) ? state.vertex_info[0].stage.program : nullptr;
+    const auto* root_ps=__builtin_expect(root_trace, 0) && state.ps_active ? state.ps_input_info.stage.program : nullptr;
     const bool root_background_depth=root_depth&&root_vs&&root_ps&&
         root_vs->shader_hash==DemonsDominantGeometry::DominantDepthVs&&
         root_ps->shader_hash==DemonsDominantGeometry::DepthPs;
@@ -3159,8 +3629,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
     std::string root_pending_input;
     std::vector<uint8_t> root_pending_binary;
     std::vector<uint32_t> root_index_words;
-    const bool lazy_draw_diagnostics = !root_trace && ::Common::Post1010::LazyDraw();
-    nlohmann::json root_vertex_sources=::Common::Post1010::EmptyContainer<nlohmann::json>(lazy_draw_diagnostics,true);
+    const bool lazy_draw_diagnostics = !root_trace;
+    std::optional<nlohmann::json> root_vertex_sources;
     const int root_phase=root_trace?DemonsPrelightTrace::Phase(root_frame):-1;
     if(root_trace&&command_seq)command_prepared=true;
     if(root_phase>=0&&(root_target!=root_colors.end()||root_depth)){
@@ -3263,8 +3733,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	PreparedIndexBuffer   index_binding;
 	if (!mesh_active) {
 		LogDrawPhase(draw.Name(), "PrepareVertexBuffers");
-		vertex_bindings = AcquireVertexBuffers(buffer, state.vertex_info[0]);
-		index_binding   = PrepareIndexBuffer(buffer, index_source);
+		AcquireVertexBuffers(buffer, state.vertex_info[0], vertex_bindings);
+		index_binding = PrepareIndexBuffer(buffer, index_source);
 	}
 	IndirectDrawFixup::Sources indirect_sources;
 	if (indirect != nullptr) {
@@ -3277,7 +3747,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			m_rebind_epoch = cache.UnregisterEpoch();
 			for (auto* stage: stages) RebindBuffers(*stage);
 			if (!mesh_active) {
-				vertex_bindings = AcquireVertexBuffers(buffer, state.vertex_info[0]);
+				AcquireVertexBuffers(buffer, state.vertex_info[0], vertex_bindings);
 				index_binding = PrepareIndexBuffer(buffer, index_source);
 			}
 			if (indirect != nullptr) indirect_sources = GetIndirectDrawFixup().AcquireSources(*indirect);
@@ -3312,7 +3782,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		return;
 	}
 	auto& pipeline = *pipeline_ptr;
-    nlohmann::json p8_use,p8_forward;
+    std::optional<nlohmann::json> p8_use, p8_forward;
     std::optional<RenderColorInfo> p8_forward_target;
     std::vector<uint32_t> p8_forward_indices;
     DemonsVertexPositionProbe::VertexWindows p8_forward_windows;
@@ -3329,15 +3799,15 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
         row["file"]=saved.file;row["valid"]=true;return row;
     };
     if(DemonsP8Capture::FullFrame(root_frame)){
-        p8_use={{"frame",root_frame},{"submit",submit_id},{"path","graphics"},
-            {"draw",root_draw},{"command",command_seq},{"stages",nlohmann::json::array()},{"targets",nlohmann::json::array()}};
+        p8_use.emplace(nlohmann::json{{"frame",root_frame},{"submit",submit_id},{"path","graphics"},
+            {"draw",root_draw},{"command",command_seq},{"stages",nlohmann::json::array()},{"targets",nlohmann::json::array()}});
         for(const auto* stage:stages)
-            p8_use["stages"].push_back(DemonsP8Reference::InspectBindings(m_context,*stage,root_frame,submit_id));
+            (*p8_use)["stages"].push_back(DemonsP8Reference::InspectBindings(m_context,*stage,root_frame,submit_id));
         for(const auto& color:std::span{state.color_info,state.color_count}){
-            if(color.image_id)p8_use["targets"].push_back({{"slot",color.target_slot},
+            if(color.image_id)(*p8_use)["targets"].push_back({{"slot",color.target_slot},
                 {"image",DemonsPrelightTrace::Identity(m_context.GetTextureCache().GetImage(color.image_id))}});
         }
-        if(state.depth_info.image_id)p8_use["depth_target"]=DemonsPrelightTrace::Identity(m_context.GetTextureCache().GetImage(state.depth_info.image_id));
+        if(state.depth_info.image_id)(*p8_use)["depth_target"]=DemonsPrelightTrace::Identity(m_context.GetTextureCache().GetImage(state.depth_info.image_id));
         if(root_ps){
             for(const auto& color:root_colors){
                 if(!color.image_id)continue;
@@ -3345,18 +3815,18 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
                 if(!DemonsP8CapturePolicy::DirectSceneTarget(root_ps->shader_hash,image.info.data.address))continue;
                 p8_forward_target=color;
                 const auto serial=++DemonsP8Reference::radiance_serial;
-                p8_use["radiance_pair"]=serial;
-                p8_forward={{"kind","radiance_draw_pair"},{"frame",root_frame},{"submit",submit_id},
+                (*p8_use)["radiance_pair"]=serial;
+                p8_forward.emplace(nlohmann::json{{"kind","radiance_draw_pair"},{"frame",root_frame},{"submit",submit_id},
                     {"pair",serial},{"command",command_seq},{"shader",root_ps->shader_hash},{"slot",color.target_slot},
                     {"indices",draw.index_count},{"instances",draw.instance_count},
                     {"index_guest",index_source.address},{"index_bytes",index_source.size},
-                    {"indirect",indirect!=nullptr}};
-                p8_forward["before"]=DemonsP8Reference::Snapshot(m_context,image,
+                    {"indirect",indirect!=nullptr}});
+                (*p8_forward)["before"]=DemonsP8Reference::Snapshot(m_context,image,
                     color.desc.view_info.base_level,color.desc.view_info.base_layer,
                     vk::ImageAspectFlagBits::eColor,root_frame,submit_id,"forward_hdr_before");
                 // This is the pre-attachment-acquisition observation. If a
                 // clear is executed, do not interpret it as the blend operand.
-                auto& g=p8_forward["geometry"];
+                auto& g=(*p8_forward)["geometry"];
                 g={{"valid",false},{"base_vertex",emit.vertex_offset},{"first_instance",emit.first_instance},
                     {"vs",root_vs?root_vs->shader_hash:0ull},{"primitive_restart",primitive_restart_enable},
                     {"topology",static_cast<uint32_t>(topology)},{"indices",draw.index_count},
@@ -3477,7 +3947,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	TraceDsMaterialDrawPopulation(draw, state, indirect != nullptr, ds_gbuffer_frame);
     if(!root_trace && ds_gbuffer_enabled && state.ps_active && bindings.pixel &&
        state.ps_input_info.stage.program && state.ps_input_info.stage.resources &&
-       Config::GetShaderDumpFolder().filename()=="ds-lighting-dumps"){
+       Config::IsDsLightingDump()){
         const auto hash=state.ps_input_info.stage.program->shader_hash;
         const auto slot=DemonsDominantGeometry::DepthProbeSlot(hash);
         const auto& snap=*state.ps_input_info.stage.resources;
@@ -3522,7 +3992,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	DsDepthFullSnapshot ds_material_depth_full_before {};
 	RenderDepthInfo ds_depth_prepass_target {};
 	int ds_depth_prepass_phase = -1;
-	if (Config::GetShaderDumpFolder().filename() == "ds-lighting-dumps" &&
+	if (Config::IsDsLightingDump() &&
 	    state.depth_info.image_id && state.depth_info.depth_write_enable &&
 	    state.depth_info.desc.info.data.address == 0x282b60000ull) {
 		const auto& gate = DemonsAdaptiveCapture::Current();
@@ -3655,7 +4125,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	// the three known shaders in the observed post-transition phase.
 	// Do not assume every nonzero auxiliary layer implies a valid material.
 	if (state.ps_active && state.ps_input_info.stage.program &&
-	    Config::GetShaderDumpFolder().filename() == "ds-lighting-dumps") {
+	    Config::IsDsLightingDump()) {
 		const auto shader = state.ps_input_info.stage.program->shader_hash;
 		const auto& watched = DemonsQueueProbe::GBufferShaders;
 		const auto match = std::ranges::find(watched, shader);
@@ -3946,7 +4416,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
     DsAlbedoSnapshot chain_before{};
     std::optional<std::array<uint32_t,64>> chain_depth{};
     uint64_t chain_version_before=0;
-    if(!root_trace && ds_gbuffer_enabled && Config::GetShaderDumpFolder().filename()=="ds-lighting-dumps"){
+    if(!root_trace && ds_gbuffer_enabled && Config::IsDsLightingDump()){
         const auto colors=std::span{state.color_info,state.color_count};
         const auto target=std::ranges::find_if(colors,[](const auto& c){
             return c.image_id && c.desc.info.data.address==DemonsQueueProbe::GBufferAddress &&
@@ -3977,15 +4447,15 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	constexpr uint8_t DsHdrReader = 1, DsComposite = 2, DsHdrWriter = 4;
 	std::array<uint8_t, DemonsQueueProbe::Queues.size()> ds_draw_stage {};
 	bool ds_live_composite_output = false;
-    nlohmann::json p8_composite;
+    std::optional<nlohmann::json> p8_composite;
 	bool ds_scene_trace = false;
 	bool ds_scene_bright = false, ds_scene_onset = false, ds_scene_paired = false;
 	bool ds_scene_post_transition = false;
 	uint32_t ds_scene_pass = 0;
 	RenderColorInfo ds_scene_target {};
 	DsSceneGridSnapshot ds_scene_before {};
-	nlohmann::json ds_scene_inputs = ::Common::Post1010::EmptyContainer<nlohmann::json>(lazy_draw_diagnostics,true);
-	if (state.ps_active && bindings.pixel && state.ps_input_info.stage.program && state.color_count) {
+	std::optional<nlohmann::json> ds_scene_inputs;
+	if (Config::IsDsLightingDump() && state.ps_active && bindings.pixel && state.ps_input_info.stage.program && state.color_count) {
 		const auto frame = m_context.GetGpu().GetFrameNum();
 		const auto shader = state.ps_input_info.stage.program->shader_hash;
 		const bool composite = shader == 0x3265b01ed00a5c01ull;
@@ -4035,7 +4505,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		                            frame == paired_dark_frame ||
 		                            late_paired_frame;
 		if (scene != colors.end() && core_writer && relevant_frame &&
-		    Config::GetShaderDumpFolder().filename() == "ds-lighting-dumps") {
+		    Config::IsDsLightingDump()) {
 			const uint32_t ordinal = ++scene_ordinal;
 			// Bounded 64-pixel snapshots across the actual writer sequence,
 			// rather than sampling the first twelve small overlays.
@@ -4076,7 +4546,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 							    m_context, input.image_id, view->info));
 					}
 				}
-				ds_scene_inputs.push_back(std::move(entry));
+				if (!ds_scene_inputs) ds_scene_inputs = nlohmann::json::array();
+				ds_scene_inputs->push_back(std::move(entry));
 			}
 		}
 		if (composite) {
@@ -4085,9 +4556,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
             MonitorDsCompositeLight(m_context, *bindings.pixel, frame);
         }
         if(composite&&root_trace&&DemonsPrelightTrace::P8Frame(frame)){
-            p8_composite={{"kind","compositor"},{"submit",submit_id},{"shader",shader},
+            p8_composite.emplace(nlohmann::json{{"kind","compositor"},{"submit",submit_id},{"shader",shader},
                 {"tick_before",m_context.GetCommandScheduler().CurrentTick()},
-                {"inputs",nlohmann::json::array()}};
+                {"inputs",nlohmann::json::array()}});
             for(size_t slot=0;slot<inputs.size();++slot){
                 const auto& binding=inputs[slot];
                 nlohmann::json input={{"slot",slot},{"guest",binding.desc.info.data.address},
@@ -4098,7 +4569,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
                     if(view!=image.views.end())input["grid"]=SnapshotP8ColorGrid(m_context,binding.image_id,view->info);
                     else input["reason"]="missing_view";
                 }
-                p8_composite["inputs"].push_back(std::move(input));
+                (*p8_composite)["inputs"].push_back(std::move(input));
             }
         }
 		if (composite && DemonsAdaptiveCapture::Current().CapturedFrame(frame)) {
@@ -4224,11 +4695,12 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		}
 	}
 	vk::ImageAspectFlags feedback_aspects;
-    DemonsPrelightTrace::active_draw=root_draw;
+	const bool root_active_draw = __builtin_expect(DemonsPrelightTrace::Enabled(), 0);
+	if (root_active_draw) DemonsPrelightTrace::active_draw = root_draw;
 	const auto rendering =
 	    AcquireRenderTargets(buffer, state.color_info, state.color_count, state.depth_info,
 	                         feedback_aspects, stages);
-    DemonsPrelightTrace::active_draw=0;
+	if (root_active_draw) DemonsPrelightTrace::active_draw = 0;
 
 	// Track the final Demon scene-composition pixel shader (identified from
 	// the guest output chain), not the unrelated 0x17defa... pass that reports
@@ -4325,16 +4797,16 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
     std::vector<uint32_t> ds_vertex_indices;
     uint32_t ds_vertex_base=0,ds_vertex_count=0;
     DemonsVertexPositionProbe::VertexWindows ds_vertex_windows;
-    const bool p8_position_due=p8_forward_target &&
-        p8_forward.value("geometry",nlohmann::json::object()).value("valid",false);
+    const bool p8_position_due=p8_forward_target && p8_forward &&
+        p8_forward->value("geometry",nlohmann::json::object()).value("valid",false);
     int ds_vertex_phase=-1;
     uint64_t ds_vertex_pair=0;
     const int64_t ds_vertex_offset=draw.IsIndexed()?int64_t{emit.vertex_offset}:int64_t{emit.first_vertex};
     bool ds_vertex_sky_pair=false;
     const char* ds_vertex_status="native_vertex_instrumentation_unavailable";
     DsDepthFullSnapshot ds_vertex_depth_before;
-    nlohmann::json ds_vertex_sources=::Common::Post1010::EmptyContainer<nlohmann::json>(lazy_draw_diagnostics,true);
-    nlohmann::json ds_vertex_pixel=::Common::Post1010::EmptyContainer<nlohmann::json>(lazy_draw_diagnostics,false);
+    std::optional<nlohmann::json> ds_vertex_sources;
+    std::optional<nlohmann::json> ds_vertex_pixel;
     struct DsVertexPair {
         int32_t frame=-1;
         int phase=-1;
@@ -4388,7 +4860,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
                     ds_vertex_count=ds_vertex_windows.Total();
                     ds_vertex_status="armed_forward_two_windows";
                     ds_vertex_phase=0;
-                    ds_vertex_pair=p8_forward.value("pair",uint64_t{0});
+                    ds_vertex_pair=p8_forward->value("pair",uint64_t{0});
                 }else if(!p8_position_due&&base>=0 && end<=UINT32_MAX && end-base<VP::MaxVertices){
                     ds_vertex_base=static_cast<uint32_t>(base);
                     ds_vertex_count=static_cast<uint32_t>(end-base+1);
@@ -4422,7 +4894,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
                     // Record the actual descriptors used by the dominant
                     // position shader, not a later CPU reconstruction.
                     const auto& bound=bindings.vertex[0];
-                    if(root_trace)ds_vertex_sources=root_vertex_sources;
+                    if(root_trace && root_vertex_sources)ds_vertex_sources=*root_vertex_sources;
                     for(uint32_t slot=0;!root_trace&&slot<bound.buffer_sources.size() && slot<bound.buffers.size();++slot){
                         const auto& source=bound.buffer_sources[slot];
                         const auto& native=bound.buffers[slot];
@@ -4447,11 +4919,12 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
                                 entry["cpu_modified"]=m_context.GetBufferCache().IsRegionCpuModified(source.address,source.size);
                             }
                         }
-                        ds_vertex_sources.push_back(std::move(entry));
+                        if (!ds_vertex_sources) ds_vertex_sources = nlohmann::json::array();
+                        ds_vertex_sources->push_back(std::move(entry));
                     }
                     if(state.ps_active && state.ps_input_info.stage.resources){
                         const auto& ps_snap=*state.ps_input_info.stage.resources;
-                        ds_vertex_pixel={{"srt",ps_snap.flattened_srt},{"user_data",ps_snap.user_data}};
+                        ds_vertex_pixel=nlohmann::json{{"srt",ps_snap.flattened_srt},{"user_data",ps_snap.user_data}};
                     }
                 }
             }
@@ -4485,9 +4958,55 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		    mesh.InputPrimitiveSize(), mesh.InputPrimitiveStep(), mesh.primitives_per_group);
 	}
 	if (indirect != nullptr && !mesh_active) {
-		const auto* vertex_program = state.vertex_info[0].stage.program;
-		indirect_records = m_indirect_fixup->Record(buffer, *indirect, indirect_sources,
-		    vertex_program ? vertex_program->shader_hash : 0);
+		static const bool ds_direct_indirect = [] {
+			const char* v = std::getenv("KYTY_DS_DIRECT_INDIRECT");
+			return v != nullptr && v[0] == '1' && v[1] == '\0';
+		}();
+		static const bool ds_trace = [] {
+			const char* v = std::getenv("KYTY_DS_FRAME_TRACE");
+			return v != nullptr && v[0] == '1' && v[1] == '\0';
+		}();
+		const uint32_t min_stride = indirect->indexed ? 20u : 16u;
+		const bool can_direct = ds_direct_indirect && !ds_trace &&
+		                        (!__builtin_expect(DemonsPrelightTrace::Enabled(), 0) || !DemonsPrelightTrace::command_seq) &&
+		                        !mesh_emulated && indirect_sources.args_buffer != nullptr &&
+		                        indirect->stride >= min_stride &&
+		                        (indirect->count_addr == 0 ||
+		                         (indirect_sources.count_buffer != nullptr &&
+		                          m_context.GetGraphics().optional_features.draw_indirect_count));
+		if (can_direct) {
+			static std::atomic<uint64_t> direct_count {0};
+			if (direct_count.fetch_add(1u, std::memory_order_relaxed) == 0u) {
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "[DS_DIRECT_INDIRECT] enabled=1 draw_indirect_count={}\n",
+				    m_context.GetGraphics().optional_features.draw_indirect_count ? 1 : 0));
+			}
+			if (buffer.IndirectArgsDirty()) {
+				if (buffer.IsRendering()) {
+					buffer.EndRendering(PassEnd::Compute);
+				}
+				vk::MemoryBarrier barrier {};
+				barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite |
+				                        vk::AccessFlagBits::eTransferWrite |
+				                        vk::AccessFlagBits::eColorAttachmentWrite |
+				                        vk::AccessFlagBits::eDepthStencilAttachmentWrite;
+				barrier.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead;
+				buffer.Handle().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+				                                vk::PipelineStageFlagBits::eDrawIndirect, {}, 1,
+				                                &barrier, 0, nullptr, 0, nullptr);
+				(void)buffer.ConsumeIndirectArgsDirty();
+			}
+			indirect_records = {.buffer       = indirect_sources.args_buffer,
+			                    .offset       = indirect_sources.args_offset,
+			                    .stride       = indirect->stride,
+			                    .count        = indirect->max_count,
+			                    .count_buffer = indirect_sources.count_buffer,
+			                    .count_offset = indirect_sources.count_offset};
+		} else {
+			const auto* vertex_program = state.vertex_info[0].stage.program;
+			indirect_records = m_indirect_fixup->Record(buffer, *indirect, indirect_sources,
+			    vertex_program ? vertex_program->shader_hash : 0);
+		}
 	}
     const bool count_draw=indirect && indirect->indexed && indirect->max_count==1 &&
         !indirect->count_addr && indirect_records.buffer && !mesh_active && !mesh_emulated &&
@@ -4638,7 +5157,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	uint32_t geometry_query = UINT32_MAX;
 	uint32_t geometry_replay_first = UINT32_MAX;
 	std::array<vk::Pipeline,3> geometry_replay {};
-	if (Config::GetShaderDumpFolder().filename() == "ds-lighting-dumps" &&
+	if (Config::IsDsLightingDump() &&
 	    graphics.occlusion_query_precise_enabled) {
 		const auto drain_geometry=[&](DsGeometryFrame& geometry){
         const auto window=root_trace?0:geometry.phase==4?8:1;
@@ -4917,7 +5436,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	MarkPassImages(buffer, mesh_emulated ? stages.subspan(1) : stages,
 	               std::span {state.color_info, state.color_count}, state.depth_info);
 	const auto vk_buffer = buffer.PassHandle();
-    const auto p8_marker=DemonsP8Reference::MarkUse(vk_buffer,std::move(p8_use));
+    const std::string p8_marker = p8_use ? DemonsP8Reference::MarkUse(vk_buffer, std::move(*p8_use)) : std::string{};
 	auto& shadow = buffer.StateShadow();
 	shadow.BeginDraw(vk_buffer, buffer.PassSerial(), pipeline.pipeline_layout, RecordShadow::Mask());
 	if (!mesh_active) {
@@ -4966,6 +5485,142 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	dynamic_state.SetAttachmentFeedbackLoopAspects(feedback_aspects);
 	dynamic_state.Commit(m_context.GetGraphics(), vk_buffer);
 	const auto material_depth_compare = dynamic_state.depth_compare_op;
+	{
+		static const bool ui_trace = [] {
+			const char* v = std::getenv("KYTY_DS_UI_TRACE");
+			return v != nullptr && v[0] == '1' && v[1] == '\0';
+		}();
+		if (ui_trace && state.color_count == 1u && state.color_info[0].image_id &&
+		    rendering.width == 1920u && rendering.height == 1080u) {
+			static int32_t  last_frame       = -1;
+			static uint32_t last_frame_draws = 0;
+			static int32_t  traced_frame     = -1;
+			static uint32_t traced_draws     = 0;
+			static uint32_t traced_frames    = 0;
+			if (root_frame != last_frame) {
+				if (traced_frames < 2u && last_frame_draws >= 45u &&
+				    (traced_frame == -1 || root_frame - traced_frame >= 120)) {
+					traced_frame = root_frame;
+					traced_draws = 0;
+					++traced_frames;
+				}
+				last_frame       = root_frame;
+				last_frame_draws = 0;
+			}
+			++last_frame_draws;
+			if (root_frame == traced_frame && traced_draws < 160u) {
+				const auto& hw    = buffer.GetRegisters();
+				const auto& vp    = dynamic_state.viewports[0];
+				const auto& sc    = dynamic_state.scissors[0];
+				const auto& blend = hw.GetBlendControl(0);
+				const auto& sf    = state.depth_info.stencil_front;
+				const auto& clip  = state.vertex_info[0].clip_space;
+				const auto& rt0   = hw.GetRenderTarget(0);
+				uint32_t ud0 = 0u, ud1 = 0u, ud2 = 0u, ud3 = 0u;
+				if (state.vertex_info[0].stage.resources) {
+					const auto& ud = state.vertex_info[0].stage.resources->user_data;
+					if (ud.size() > 0) ud0 = ud[0];
+					if (ud.size() > 1) ud1 = ud[1];
+					if (ud.size() > 2) ud2 = ud[2];
+					if (ud.size() > 3) ud3 = ud[3];
+				}
+				const uint32_t draw_idx = traced_draws++;
+				const uint64_t vs_hash  = root_vs ? root_vs->shader_hash : 0ull;
+				const uint64_t ps_hash  = root_ps ? root_ps->shader_hash : 0ull;
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "[DS_UI_DRAW] f={} #{} vs=0x{:016x} ps=0x{:016x} idx={} inst={} fv={} vo={} fi={} topo={} rect={} vp=({:.0f},{:.0f},{:.0f}x{:.0f}) sc=({},{},{}x{}) clip={}({:.2f},{:.2f}) depth={} st={}(op={},ref={},cm={:x},wm={:x}) blend={}(sep={},c={},{},{},a={},{},{}) mask=({:x},{:x}) rt=({},{},{}) ud={:x},{:x},{:x},{:x}\n",
+				    root_frame, draw_idx, vs_hash, ps_hash,
+				    draw.index_count, draw.instance_count, emit.first_vertex, emit.vertex_offset, emit.first_instance,
+				    static_cast<uint32_t>(topology),
+				    Prospero::IsRectList(buffer.GetUserConfig().GetPrimType()) ? 1 : 0,
+				    vp.x, vp.y, vp.width, vp.height,
+				    sc.offset.x, sc.offset.y, sc.extent.width, sc.extent.height,
+				    clip.enabled ? 1 : 0, clip.scale[0], clip.scale[1],
+				    state.depth_info.image_id ? 1 : 0,
+				    state.depth_info.stencil_test_enable ? 1 : 0,
+				    static_cast<uint32_t>(sf.compareOp), sf.reference, sf.compareMask, sf.writeMask,
+				    blend.enable ? 1 : 0, blend.separate_alpha_blend ? 1 : 0,
+				    static_cast<uint32_t>(blend.color_srcblend),
+				    static_cast<uint32_t>(blend.color_destblend),
+				    static_cast<uint32_t>(blend.color_comb_fcn),
+				    static_cast<uint32_t>(blend.alpha_srcblend),
+				    static_cast<uint32_t>(blend.alpha_destblend),
+				    static_cast<uint32_t>(blend.alpha_comb_fcn),
+				    hw.GetRenderTargetMask(), hw.GetShaderRegisters().m_cbShaderMask,
+				    static_cast<uint32_t>(rt0.info.format),
+				    static_cast<uint32_t>(rt0.info.channel_type),
+				    static_cast<uint32_t>(rt0.info.channel_order),
+				    ud0, ud1, ud2, ud3));
+				if (draw_idx < 25u &&
+				    (vs_hash == 0xf9e75e651b055f5dull || vs_hash == 0x87f8e2aba008556dull)) {
+					if (state.ps_input_info.stage.resources &&
+					    !state.ps_input_info.stage.resources->images.empty()) {
+						const auto& img = state.ps_input_info.stage.resources->images[0];
+						if (img.dword_count >= 8u) {
+							Log::WriteToConsoleAndLog(fmt::format(
+							    "[DS_UI_TEX] #{} t#={:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x}\n",
+							    draw_idx, img.dwords[0], img.dwords[1], img.dwords[2], img.dwords[3],
+							    img.dwords[4], img.dwords[5], img.dwords[6], img.dwords[7]));
+						}
+					}
+					const uint32_t base_v = emit.first_vertex;
+					const uint32_t n_verts = std::min<uint32_t>(draw.index_count, 4u);
+					for (int b = 0; b < std::min(state.vertex_info[0].buffers_num, 4); ++b) {
+						const auto& vb = state.vertex_info[0].buffers[b];
+						if (vb.addr == 0 || vb.stride == 0 || vb.stride > 64u) continue;
+						const uint64_t off = uint64_t {base_v} * vb.stride;
+						const uint64_t len = uint64_t {n_verts} * vb.stride;
+						if (LibKernel::Memory::IsMappedRange(vb.addr + off, len)) {
+							std::string s = fmt::format("[DS_UI_VB] #{} vb{} addr=0x{:x} stride={} :",
+							                            draw_idx, b, vb.addr, vb.stride);
+							for (uint32_t vi = 0; vi < n_verts; ++vi) {
+								float f[16] {};
+								const uint32_t nf = std::min<uint32_t>(vb.stride / 4u, 12u);
+								std::memcpy(f, reinterpret_cast<const void*>(vb.addr + off + uint64_t {vi} * vb.stride), nf * 4u);
+								s += fmt::format(" v{}(", vi);
+								for (uint32_t fi = 0; fi < nf; ++fi) {
+									if (fi) s += ",";
+									s += fmt::format("{:.3f}", f[fi]);
+								}
+								s += ")";
+							}
+							s += "\n";
+							Log::WriteToConsoleAndLog(s);
+						}
+					}
+					if (state.vertex_info[0].buffers_num == 0 && state.vertex_info[0].stage.resources) {
+						const auto& bufs = state.vertex_info[0].stage.resources->buffers;
+						for (size_t b = 0; b < std::min<size_t>(bufs.size(), 4u); ++b) {
+							if (bufs[b].dword_count < 4u) continue;
+							const auto& w = bufs[b].dwords;
+							const uint64_t addr = uint64_t {w[0]} | (uint64_t {w[1] & 0xffffu} << 32u);
+							const uint32_t stride = (w[1] >> 16u) & 0x3fffu;
+							if (addr == 0 || stride == 0 || stride > 64u) continue;
+							const uint64_t off = uint64_t {base_v} * stride;
+							const uint64_t len = uint64_t {n_verts} * stride;
+							if (LibKernel::Memory::IsMappedRange(addr + off, len)) {
+								std::string s = fmt::format("[DS_UI_SB] #{} sb{} addr=0x{:x} stride={} :",
+								                            draw_idx, b, addr, stride);
+								for (uint32_t vi = 0; vi < n_verts; ++vi) {
+									float f[16] {};
+									const uint32_t nf = std::min<uint32_t>(stride / 4u, 12u);
+									std::memcpy(f, reinterpret_cast<const void*>(addr + off + uint64_t {vi} * stride), nf * 4u);
+									s += fmt::format(" v{}(", vi);
+									for (uint32_t fi = 0; fi < nf; ++fi) {
+										if (fi) s += ",";
+										s += fmt::format("{:.3f}", f[fi]);
+									}
+									s += ")";
+								}
+								s += "\n";
+								Log::WriteToConsoleAndLog(s);
+							}
+						}
+					}
+				}
+			}
+		}
+	}
     if(DemonsP8Capture::FullFrame(root_frame)&&root_ps&&
        root_ps->shader_hash==DemonsP8CapturePolicy::CompositePS&&!p8_marker.empty()){
         const auto& vp=dynamic_state.viewports[0];const auto& sc=dynamic_state.scissors[0];
@@ -5297,7 +5952,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
         std::vector<uint32_t> values(words);
         std::memcpy(values.data(),storage->Mapped().data(),words*sizeof(uint32_t));
         if(p8_position_due){
-            auto& g=p8_forward["geometry"];
+            auto& g=(*p8_forward)["geometry"];
             g["position_payload"]=p8_save_words(values);
             g["position_header_words"]=VP::Header;g["position_stride_words"]=VP::Stride;
             g["position_window_count"]=ds_vertex_windows.count;
@@ -5436,8 +6091,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
             {"stencil_reference_back",back_ref},{"depth_load_clear",state.depth_info.depth_load_clear_enable},
             {"depth_clear_value",state.depth_info.depth_clear_value},
             {"depth_region",std::move(depth_region)},
-            {"vertex_sources",std::move(::Common::Post1010::RestoreContainer(ds_vertex_sources,lazy_draw_diagnostics,true))},
-            {"pixel_resources",std::move(::Common::Post1010::RestoreContainer(ds_vertex_pixel,lazy_draw_diagnostics,false))},
+            {"vertex_sources",ds_vertex_sources?std::move(*ds_vertex_sources):nlohmann::json::array()},
+            {"pixel_resources",ds_vertex_pixel?std::move(*ds_vertex_pixel):nlohmann::json::object()},
             {"srt",snap.flattened_srt},{"user_data",snap.user_data},{"descriptors",std::move(descriptors)},
             {"columns",{"vertex","instance","transform","clip_x","clip_y","clip_z","clip_w","clip_distance",
                 "input_x","input_y","input_z","m00","m01","m02","m03","m10","m11","m12","m13","m20","m21","m22","m23"}},
@@ -6002,7 +6657,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		    {"paired_event", ds_scene_paired},
 		    {"post_transition_candidate", ds_scene_post_transition},
 		    {"before", DsSceneGridJson(ds_scene_before)}, {"after", DsSceneGridJson(after)},
-		    {"changed_cells", changed_cells}, {"inputs", ::Common::Post1010::RestoreContainer(ds_scene_inputs,lazy_draw_diagnostics,true)},
+		    {"changed_cells", changed_cells}, {"inputs", ds_scene_inputs ? std::move(*ds_scene_inputs) : nlohmann::json::array()},
 		    {"pixel_shader_data", std::vector<uint32_t>(
 		        bindings.pixel->shader_data.begin(),
 		        bindings.pixel->shader_data.begin() +
@@ -6057,27 +6712,27 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		    rendering.color_attachments[ds_scene_target.target_slot].is_clear, name,
 		    file.good()));
 	}
-    if(p8_forward_target){
-        p8_forward["geometry"]["position_status"]=ds_vertex_status;
+    if(p8_forward_target && p8_forward){
+        (*p8_forward)["geometry"]["position_status"]=ds_vertex_status;
         const auto& color=*p8_forward_target;
         const auto& regs=buffer.GetRegisters();
         const auto& blend=regs.GetBlendControl(color.target_slot);
         const auto& dyn=m_context.GetCommandScheduler().GetDynamicState();
         auto& image=m_context.GetTextureCache().GetImage(color.image_id);
-        p8_forward["raster"]={{"target_mask",regs.GetRenderTargetMask()},
+        (*p8_forward)["raster"]={{"target_mask",regs.GetRenderTargetMask()},
             {"shader_mask",regs.GetShaderRegisters().m_cbShaderMask},
             {"native_color_write",static_cast<bool>(dyn.color_write_enables[color.target_slot])},
             {"load_clear",rendering.color_attachments[color.target_slot].is_clear},
             {"blend",blend.enable},{"blend_src",blend.color_srcblend},{"blend_dst",blend.color_destblend},
             {"blend_op",blend.color_comb_fcn},{"depth_test",state.depth_info.depth_test_enable},
             {"depth_write",state.depth_info.depth_write_enable},{"stencil_test",state.depth_info.stencil_test_enable}};
-        p8_forward["after"]=DemonsP8Reference::Snapshot(m_context,image,
+        (*p8_forward)["after"]=DemonsP8Reference::Snapshot(m_context,image,
             color.desc.view_info.base_level,color.desc.view_info.base_layer,
             vk::ImageAspectFlagBits::eColor,root_frame,submit_id,"forward_hdr_after");
-        DemonsP8Reference::WriteEvent(p8_forward);
+        DemonsP8Reference::WriteEvent(*p8_forward);
     }
-    if(!p8_composite.is_null()){
-        p8_composite["outputs"]=nlohmann::json::array();
+    if(p8_composite && !p8_composite->is_null()){
+        (*p8_composite)["outputs"]=nlohmann::json::array();
         for(uint32_t i=0;i<state.color_count;++i){
             const auto& color=state.color_info[i];
             nlohmann::json output={{"slot",color.target_slot},{"guest",color.desc.info.data.address},
@@ -6088,14 +6743,14 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
                     color.desc.view_info.base_level,color.desc.view_info.base_layer,
                     vk::ImageAspectFlagBits::eColor,root_frame,submit_id,"compositor");
             }
-            p8_composite["outputs"].push_back(std::move(output));
+            (*p8_composite)["outputs"].push_back(std::move(output));
         }
-        p8_composite["tick_after"]=m_context.GetCommandScheduler().CurrentTick();
+        (*p8_composite)["tick_after"]=m_context.GetCommandScheduler().CurrentTick();
         if(DemonsP8Capture::FullFrame(root_frame)&&!p8_marker.empty()){
-            auto paired=p8_composite;paired["kind"]="composite_after";paired["frame"]=root_frame;paired["use"]=p8_marker;
+            auto paired=*p8_composite;paired["kind"]="composite_after";paired["frame"]=root_frame;paired["use"]=p8_marker;
             DemonsP8Reference::WriteEvent(paired);
         }
-        DemonsPrelightTrace::RecordP8Boundary(root_frame,std::move(p8_composite));
+        DemonsPrelightTrace::RecordP8Boundary(root_frame,std::move(*p8_composite));
     }
 	if (ds_live_composite_output) {
 		const auto frame = m_context.GetGpu().GetFrameNum();
@@ -6259,7 +6914,12 @@ void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 	                    reinterpret_cast<uint64_t>(args.index_addr));
 
 	Common::LockGuard lock(m_context.GetMutex());
-    DemonsPrelightTrace::CommandScope ds_cmd(DsGuestCommand(m_context,buffer,submit_id,"indexed",reinterpret_cast<uint64_t>(args.index_addr),args.index_count,args.instance_count));
+	DemonsPrelightTrace::CommandScope ds_cmd;
+	if (__builtin_expect(DemonsPrelightTrace::Enabled(), 0)) {
+		ds_cmd.Begin(DsGuestCommand(m_context, buffer, submit_id, "indexed",
+		                            reinterpret_cast<uint64_t>(args.index_addr), args.index_count,
+		                            args.instance_count));
+	}
 	if (args.index_count == 0 || args.instance_count == 0) {
         ds_cmd.outcome="zero_count";
 		return;
@@ -6402,7 +7062,11 @@ void RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
 	                    args.first_instance);
 
 	Common::LockGuard lock(m_context.GetMutex());
-    DemonsPrelightTrace::CommandScope ds_cmd(DsGuestCommand(m_context,buffer,submit_id,"auto",0,args.vertex_count,args.instance_count));
+	DemonsPrelightTrace::CommandScope ds_cmd;
+	if (__builtin_expect(DemonsPrelightTrace::Enabled(), 0)) {
+		ds_cmd.Begin(DsGuestCommand(m_context, buffer, submit_id, "auto", 0, args.vertex_count,
+		                            args.instance_count));
+	}
 	if (args.vertex_count == 0 || args.instance_count == 0) {
         ds_cmd.outcome="zero_count";
 		return;
@@ -6593,19 +7257,70 @@ static void LogIndirectFallback(const char* reason,const IndirectDrawArgs& args,
 	}
 }
 
+GpuPipeline::Prefetch RenderExecutor::PrefetchDrawIndirect(
+    CommandBuffer& buffer, const IndirectDrawArgs& args, GpuPipeline::PreparedDrawShaders& out) {
+	using GpuPipeline::Prefetch;
+	if (!args.sgprs.enabled || args.ds_split_child || UfcPerf::AstroEnabled() ||
+	    DemonsIndirectWitness::Enabled()) {
+		return Prefetch::Inline;
+	}
+	if (IndirectDrawUnsupported(m_context, buffer, args) != nullptr) {
+		return Prefetch::Inline;
+	}
+	if (!DrawHasValidVertexShader(buffer.GetShaders())) {
+		return Prefetch::NoWalk;
+	}
+	vk::PrimitiveTopology topology = vk::PrimitiveTopology::ePointList;
+	if (!GetDrawTopology(buffer.GetUserConfig(), topology)) {
+		return Prefetch::NoWalk;
+	}
+	const auto debug_op =
+	    args.indexed ? CommandBufferDebugOp::DrawIndex : CommandBufferDebugOp::DrawIndexAuto;
+	const DrawCallInfo draw {debug_op, args.max_count, 1, 0};
+	const auto&        hw          = buffer.GetRegisters();
+	const auto&        shader_regs = hw.GetShaderRegisters();
+	out.color_output_mask          = DrawColorOutputMask(hw);
+	out.indirect                   = args.sgprs;
+	out.ps_active = buffer.GetShaders().GetPs().ps_regs.data_addr != 0 &&
+	                (out.color_output_mask != 0 ||
+	                 PixelShaderHasDepthOrCoverageSideEffects(shader_regs));
+	if (DemonsPcRenderParity::Enabled()) {
+		out.ps_active = DemonsPcRenderParity::PixelActive(
+		    buffer.GetShaders().GetPs().ps_regs.data_addr != 0, hw.GetRenderTargetMask(),
+		    shader_regs.m_cbShaderMask, PixelShaderHasDepthOrCoverageSideEffects(shader_regs));
+	}
+	RefreshShadersInto(buffer, draw, out.color_output_mask, out.ps_active, out.programs,
+	                   out.vertex_info, out.ps_input_info, out.indirect);
+	if (out.programs.ready) {
+		const auto& vertex = out.vertex_info[0];
+		if (out.programs.VertexStageCount() != 1 || !vertex.indirect.enabled ||
+		    (vertex.stage.program != nullptr && vertex.stage.program->stage == ShaderType::Mesh &&
+		     (!args.indexed || args.max_count != 1 || args.count_addr != 0))) {
+			return Prefetch::Inline;
+		}
+		out.OwnResources();
+	}
+	return Prefetch::Prepared;
+}
+
 bool RenderExecutor::DrawIndirect(uint64_t submit_id, CommandBuffer& buffer,
                                   const IndirectDrawArgs& args) {
 	KYTY_PROFILER_FUNCTION();
 
 	EXIT_IF(buffer.IsInvalid() || !args.sgprs.enabled);
-    DemonsPrelightTrace::CommandScope ds_cmd(DsGuestCommand(m_context,buffer,submit_id,
-        args.indexed?"indirect_indexed":"indirect_auto",args.index_base_addr,args.max_count,1,
-        args.args_addr,args.count_addr,args.stride,args.index_buffer_size));
+	DemonsPrelightTrace::CommandScope ds_cmd;
+	if (__builtin_expect(DemonsPrelightTrace::Enabled(), 0)) {
+		ds_cmd.Begin(DsGuestCommand(m_context, buffer, submit_id,
+		                            args.indexed ? "indirect_indexed" : "indirect_auto",
+		                            args.index_base_addr, args.max_count, 1, args.args_addr,
+		                            args.count_addr, args.stride, args.index_buffer_size));
+	}
 	if (const char* reason = IndirectDrawUnsupported(m_context, buffer, args); reason != nullptr) {
-        ds_cmd.outcome="cpu_fallback";
-        DemonsIndirectWitness::NoteFallback(args.args_addr, reason,
-            DemonsPrelightTrace::command_seq, submit_id,
-            m_context.GetCommandScheduler().CurrentTick());
+		ds_cmd.outcome = "cpu_fallback";
+		const uint64_t cmd_seq =
+		    __builtin_expect(DemonsPrelightTrace::Enabled(), 0) ? DemonsPrelightTrace::command_seq : 0ull;
+		DemonsIndirectWitness::NoteFallback(args.args_addr, reason, cmd_seq, submit_id,
+		                                    m_context.GetCommandScheduler().CurrentTick());
 		LogIndirectFallback(reason,args,submit_id,m_context.GetCommandScheduler().CurrentTick());
 		return false;
 	}

@@ -266,7 +266,7 @@ void EmitDirectInstruction(ValueEmitContext& ctx, const IR::Inst& inst) {
 	using Op = IR::ValueOpcode;
 	const auto op = inst.GetOpcode();
 	if (ctx.half != 0 &&
-	    (op == Op::Ballot || op == Op::ReadFirstLane || op == Op::SubgroupUMinU32 ||
+	    (op == Op::Ballot || op == Op::ReadFirstLane || IR::IsSubgroupReductionOpcode(op) ||
 	     op == Op::ReadConstBuffer || op == Op::ReadRealtimeClock ||
 	     (op == Op::LoadAddressU32 && ctx.Memory(inst).kind == IR::ResourceKind::ScalarAddress))) {
 		// Whole-wave results, clocks and SMEM loads match in both guest wave halves.
@@ -727,6 +727,377 @@ void EmitDispatcherFunction(ValueEmitContext& ctx, const DispatcherFunctionState
 	EmitReturn(ctx);
 }
 
+void AnalyzePureWorkgroupBarriers(EmitterState& state) {
+	state.pure_workgroup_barriers.clear();
+	const auto& program = state.program;
+	if (program.stage == ShaderType::TessellationControl ||
+	    state.lds_storage_class == spv::StorageClassStorageBuffer ||
+	    program.blocks.empty()) {
+		return;
+	}
+	const auto written = [](const auto& resource) { return resource.written; };
+	const bool any_buffer_written = std::ranges::any_of(program.info.buffers, written);
+	const bool any_image_written  = std::ranges::any_of(program.info.images, written);
+	if (!any_buffer_written && !any_image_written) {
+		return;
+	}
+
+	using Op = IR::ValueOpcode;
+	const auto is_global_write = [&](const IR::Inst& inst) -> bool {
+		switch (inst.GetOpcode()) {
+			case Op::StoreBufferU8: case Op::StoreBufferU16: case Op::StoreBufferU32:
+			case Op::StoreBufferU32x2: case Op::StoreBufferU32x3: case Op::StoreBufferU32x4:
+			case Op::BufferAtomicSwap32: case Op::BufferAtomicCmpSwap32: case Op::BufferAtomicSwap64:
+			case Op::BufferAtomicIAdd32: case Op::BufferAtomicIAdd64: case Op::BufferAtomicISub32:
+			case Op::BufferAtomicSMin32: case Op::BufferAtomicUMin32: case Op::BufferAtomicSMax32:
+			case Op::BufferAtomicUMax32: case Op::BufferAtomicAnd32: case Op::BufferAtomicAnd64:
+			case Op::BufferAtomicOr32: case Op::BufferAtomicOr64: case Op::BufferAtomicXor32:
+			case Op::BufferAtomicFMin32: case Op::BufferAtomicFMax32:
+			case Op::ImageWrite:
+			case Op::ImageAtomicCompareSwap32: case Op::ImageAtomicSwap32: case Op::ImageAtomicSwap64:
+			case Op::ImageAtomicIAdd32: case Op::ImageAtomicIAdd64:
+			case Op::ImageAtomicSMin32: case Op::ImageAtomicUMin32: case Op::ImageAtomicUMin64:
+			case Op::ImageAtomicSMax32: case Op::ImageAtomicUMax32: case Op::ImageAtomicUMax64:
+			case Op::ImageAtomicAnd32: case Op::ImageAtomicAnd64:
+			case Op::ImageAtomicOr32: case Op::ImageAtomicOr64:
+			case Op::ImageAtomicXor32: case Op::ImageAtomicXor64:
+			case Op::ImageAtomicFMin32: case Op::ImageAtomicFMax32:
+			case Op::DataAppend: case Op::DataConsume:
+			case Op::DebugLogStoreU32: case Op::RetraceStoreU32: case Op::RetraceAppendU32:
+				return true;
+			case Op::StoreAddressU8: case Op::StoreAddressU16: case Op::StoreAddressU32:
+				return program.memory_info.at(inst.Flags<IR::MemoryFlags>().index).kind !=
+				       IR::ResourceKind::Scratch;
+			default:
+				return false;
+		}
+	};
+	const auto is_writable_global_read = [&](const IR::Inst& inst) -> bool {
+		switch (inst.GetOpcode()) {
+			case Op::LoadBufferU8: case Op::LoadBufferU16: case Op::LoadBufferU32:
+			case Op::LoadBufferU32x2: case Op::LoadBufferU32x3: case Op::LoadBufferU32x4:
+			case Op::RetraceLoadU32:
+				return any_buffer_written;
+			case Op::ReadConstBuffer: {
+				const auto* res = inst.Arg(0).Resolve().TryInstruction();
+				if (res == nullptr || res->GetOpcode() != Op::GetBufferResource) {
+					return any_buffer_written;
+				}
+				const auto idx = res->Flags<uint32_t>();
+				return idx >= program.info.buffers.size() || program.info.buffers[idx].written;
+			}
+			case Op::ImageRead: case Op::ImageSampleRaw: case Op::ImageGatherRaw:
+				return any_image_written;
+			case Op::LoadAddressU8: case Op::LoadAddressU16: case Op::LoadAddressU32: {
+				const auto kind = program.memory_info.at(inst.Flags<IR::MemoryFlags>().index).kind;
+				return kind != IR::ResourceKind::Scratch &&
+				       kind != IR::ResourceKind::ScalarAddress &&
+				       (program.info.bda_writes || any_buffer_written);
+			}
+			default:
+				return false;
+		}
+	};
+	const auto is_ordering_sink = [](Op op) -> bool {
+		switch (op) {
+			case Op::WriteSharedU8: case Op::WriteSharedU16: case Op::WriteSharedU32:
+			case Op::WriteSharedU32x2: case Op::WriteSharedU32x3: case Op::WriteSharedU32x4:
+			case Op::SharedAtomicFMin32: case Op::SharedAtomicFMax32:
+			case Op::SharedAtomicSwap32: case Op::SharedAtomicIAdd32:
+			case Op::SharedAtomicIAdd64: case Op::SharedAtomicISub32:
+			case Op::SharedAtomicInc32: case Op::SharedAtomicDec32:
+			case Op::SharedAtomicSMin32: case Op::SharedAtomicUMin32:
+			case Op::SharedAtomicSMax32: case Op::SharedAtomicUMax32:
+			case Op::SharedAtomicUMax64: case Op::SharedAtomicCmpSwap32:
+			case Op::SharedAtomicCmpSwap64: case Op::SharedAtomicAnd32:
+			case Op::SharedAtomicOr32: case Op::SharedAtomicOr64:
+			case Op::SharedAtomicXor32: case Op::SharedAtomicMaskedOr32:
+				return true;
+			default:
+				return false;
+		}
+	};
+
+	const size_t nblocks = program.blocks.size();
+	std::unordered_map<const IR::Block*, size_t> block_index;
+	block_index.reserve(nblocks);
+	for (size_t i = 0; i < nblocks; ++i) {
+		block_index.emplace(program.blocks[i], i);
+	}
+
+	struct Loc {
+		size_t          block = 0;
+		size_t          pos   = 0;
+		const IR::Inst* inst  = nullptr;
+	};
+	std::vector<Loc> barriers;
+	std::vector<uint8_t> block_has_gwrite(nblocks, 0);
+	std::vector<std::vector<const IR::Inst*>> block_insts(nblocks);
+	for (size_t bi = 0; bi < nblocks; ++bi) {
+		size_t pos = 0;
+		for (const auto& inst: *program.blocks[bi]) {
+			block_insts[bi].push_back(&inst);
+			if (inst.GetOpcode() == Op::Barrier) {
+				barriers.push_back({bi, pos, &inst});
+			}
+			if (is_global_write(inst)) {
+				block_has_gwrite[bi] = 1;
+			}
+			++pos;
+		}
+	}
+	if (barriers.empty()) {
+		return;
+	}
+
+	std::vector<std::vector<size_t>> succs(nblocks), preds(nblocks);
+	for (size_t bi = 0; bi < nblocks; ++bi) {
+		const auto* blk = program.blocks[bi];
+		if (blk->terminator.kind == CFG::TerminatorKind::Unsupported) {
+			return;
+		}
+		for (const auto* succ: blk->ImmSuccessors()) {
+			const auto it = block_index.find(succ);
+			if (it == block_index.end()) continue;
+			succs[bi].push_back(it->second);
+			preds[it->second].push_back(bi);
+		}
+	}
+
+	// Forward reachability: can a global write reach block entry?
+	std::vector<uint8_t> in_gwrite(nblocks, 0);
+	bool changed = true;
+	while (changed) {
+		changed = false;
+		for (size_t bi = 0; bi < nblocks; ++bi) {
+			if (in_gwrite[bi]) continue;
+			for (size_t p: preds[bi]) {
+				if (in_gwrite[p] || block_has_gwrite[p]) {
+					in_gwrite[bi] = 1;
+					changed = true;
+					break;
+				}
+			}
+		}
+	}
+
+	// Backward reachability: can a global write be reached after block exit?
+	std::vector<uint8_t> out_gwrite(nblocks, 0);
+	changed = true;
+	while (changed) {
+		changed = false;
+		for (size_t bi = nblocks; bi-- > 0;) {
+			if (out_gwrite[bi]) continue;
+			for (size_t s: succs[bi]) {
+				if (block_has_gwrite[s] || out_gwrite[s]) {
+					out_gwrite[bi] = 1;
+					changed = true;
+					break;
+				}
+			}
+		}
+	}
+
+	// Build def-use map and inst -> (block, pos) lazily only if a barrier needs WAR proof.
+	bool built_def_use = false;
+	std::unordered_map<const IR::Inst*, std::pair<size_t, size_t>> inst_loc;
+	std::unordered_map<const IR::Inst*, std::vector<const IR::Inst*>> users;
+	std::unordered_map<const IR::Inst*, std::vector<size_t>> term_users;
+	auto ensure_def_use = [&]() {
+		if (built_def_use) return;
+		built_def_use = true;
+		for (size_t bi = 0; bi < nblocks; ++bi) {
+			for (size_t pos = 0; pos < block_insts[bi].size(); ++pos) {
+				const auto* inst = block_insts[bi][pos];
+				inst_loc.emplace(inst, std::pair {bi, pos});
+				for (size_t a = 0; a < inst->NumArgs(); ++a) {
+					if (const auto* def = inst->Arg(a).Resolve().TryInstruction(); def != nullptr) {
+						users[def].push_back(inst);
+					}
+				}
+			}
+			const auto* blk = program.blocks[bi];
+			if (!blk->condition.IsEmpty()) {
+				if (const auto* def = blk->condition.Resolve().TryInstruction(); def != nullptr) {
+					term_users[def].push_back(bi);
+				}
+			}
+			if (!blk->indirect_target.IsEmpty()) {
+				if (const auto* def = blk->indirect_target.Resolve().TryInstruction(); def != nullptr) {
+					term_users[def].push_back(bi);
+				}
+			}
+		}
+	};
+
+	for (const auto& b: barriers) {
+		// 1. RAW/WAW check: any global write reachable before this barrier requires global semantics.
+		bool prior_gwrite = in_gwrite[b.block] != 0;
+		for (size_t pos = 0; !prior_gwrite && pos < b.pos; ++pos) {
+			if (is_global_write(*block_insts[b.block][pos])) prior_gwrite = true;
+		}
+		if (prior_gwrite) continue;
+
+		// 2. If no global write is reachable after this barrier either, no WAR is possible.
+		bool after_gwrite = out_gwrite[b.block] != 0;
+		for (size_t pos = b.pos + 1u; !after_gwrite && pos < block_insts[b.block].size(); ++pos) {
+			if (is_global_write(*block_insts[b.block][pos])) after_gwrite = true;
+		}
+		if (!after_gwrite) {
+			state.pure_workgroup_barriers.insert(b.inst);
+			continue;
+		}
+
+		// 3. WAR check: find all blocks that can reach this barrier.
+		std::vector<uint8_t> can_reach_b(nblocks, 0);
+		std::vector<size_t> worklist;
+		for (size_t p: preds[b.block]) {
+			if (!can_reach_b[p]) {
+				can_reach_b[p] = 1;
+				worklist.push_back(p);
+			}
+		}
+		while (!worklist.empty()) {
+			const size_t cur = worklist.back();
+			worklist.pop_back();
+			for (size_t p: preds[cur]) {
+				if (!can_reach_b[p]) {
+					can_reach_b[p] = 1;
+					worklist.push_back(p);
+				}
+			}
+		}
+
+		ensure_def_use();
+		bool war_safe = true;
+		auto prove_consumed_before_barrier = [&](const IR::Inst* seed) -> bool {
+			const auto loc_it = inst_loc.find(seed);
+			if (loc_it == inst_loc.end()) return false;
+			const auto [seed_blk, seed_pos] = loc_it->second;
+
+			// Collect all ordering sinks (WriteShared / SharedAtomic / branch condition) that
+			// transitively consume `seed`. Record earliest sink position per block.
+			std::vector<size_t> earliest_sink(nblocks, SIZE_MAX);
+			std::unordered_set<const IR::Inst*> seen_defs;
+			std::vector<const IR::Inst*> def_stack;
+			seen_defs.insert(seed);
+			def_stack.push_back(seed);
+			while (!def_stack.empty()) {
+				const auto* cur = def_stack.back();
+				def_stack.pop_back();
+				if (const auto tu = term_users.find(cur); tu != term_users.end()) {
+					for (size_t tb: tu->second) {
+						earliest_sink[tb] = std::min(earliest_sink[tb], block_insts[tb].size());
+					}
+				}
+				const auto it = users.find(cur);
+				if (it == users.end()) continue;
+				for (const auto* u: it->second) {
+					if (is_ordering_sink(u->GetOpcode())) {
+						if (const auto ul = inst_loc.find(u); ul != inst_loc.end()) {
+							const auto [ub, up] = ul->second;
+							// Ignore a sink at or before seed in the same block unless reached via loop.
+							if (ub != seed_blk || up > seed_pos) {
+								earliest_sink[ub] = std::min(earliest_sink[ub], up);
+							}
+						}
+					} else if (seen_defs.insert(u).second) {
+						def_stack.push_back(u);
+					}
+				}
+			}
+
+			// Forward CFG walk from (seed_blk, seed_pos), stopping at any ordering sink.
+			// If (b.block, b.pos) is NOT reachable, every path must consume `seed` before barrier.
+			if (seed_blk == b.block && seed_pos < b.pos) {
+				if (earliest_sink[seed_blk] < b.pos) {
+					return true;
+				}
+				return false;
+			}
+			// If a sink occurs later in seed_blk itself, every exit from seed_blk passes through it.
+			if (earliest_sink[seed_blk] <= block_insts[seed_blk].size()) {
+				return true;
+			}
+			std::vector<uint8_t> visited(nblocks, 0);
+			std::vector<size_t> stack;
+			for (size_t s: succs[seed_blk]) {
+				if (!visited[s]) {
+					visited[s] = 1;
+					stack.push_back(s);
+				}
+			}
+			while (!stack.empty()) {
+				const size_t cur = stack.back();
+				stack.pop_back();
+				const size_t sink_pos = earliest_sink[cur];
+				if (cur == b.block) {
+					if (sink_pos >= b.pos) {
+						return false; // Reached barrier before any sink in b.block!
+					}
+					continue; // Blocked before barrier; don't continue past sink.
+				}
+				if (sink_pos <= block_insts[cur].size()) {
+					continue; // Blocked in cur before exiting cur.
+				}
+				for (size_t s: succs[cur]) {
+					if (!visited[s]) {
+						visited[s] = 1;
+						stack.push_back(s);
+					}
+				}
+			}
+			return true;
+		};
+
+		for (size_t bi = 0; war_safe && bi < nblocks; ++bi) {
+			const bool in_pred = can_reach_b[bi] != 0;
+			if (!in_pred && bi != b.block) continue;
+			const size_t max_pos = (bi == b.block && !in_pred) ? b.pos : block_insts[bi].size();
+			for (size_t pos = 0; war_safe && pos < max_pos; ++pos) {
+				const auto* inst = block_insts[bi][pos];
+				if (!is_writable_global_read(*inst)) continue;
+				const auto op = inst->GetOpcode();
+				const bool is_vec_load = op == Op::LoadBufferU32x2 || op == Op::LoadBufferU32x3 ||
+				                         op == Op::LoadBufferU32x4;
+				if (is_vec_load) {
+					// Prove every component extracted from a vector buffer load is consumed before
+					// the barrier so the backend cannot split and sink an unused component load.
+					const auto it = users.find(inst);
+					if (it == users.end() || it->second.empty()) {
+						war_safe = false;
+						break;
+					}
+					bool all_extracts = true;
+					for (const auto* u: it->second) {
+						const auto uop = u->GetOpcode();
+						if (uop != Op::CompositeExtractU32x2 && uop != Op::CompositeExtractU32x3 &&
+						    uop != Op::CompositeExtractU32x4) {
+							all_extracts = false;
+							break;
+						}
+					}
+					if (all_extracts) {
+						for (const auto* u: it->second) {
+							if (!prove_consumed_before_barrier(u)) {
+								war_safe = false;
+								break;
+							}
+						}
+					} else if (!prove_consumed_before_barrier(inst)) {
+						war_safe = false;
+					}
+				} else if (!prove_consumed_before_barrier(inst)) {
+					war_safe = false;
+				}
+			}
+		}
+		if (war_safe) {
+			state.pure_workgroup_barriers.insert(b.inst);
+		}
+	}
+}
+
 } // namespace
 
 uint32_t TypeId(EmitterState& state, IR::Type type) {
@@ -940,6 +1311,7 @@ const char* MeshPassesUnsupported(const IR::Program& program) {
 }
 
 void EmitProgram(EmitterState& state) {
+	AnalyzePureWorkgroupBarriers(state);
 	const auto&      program = state.program;
 	ValueEmitContext ctx(state);
 	ValueEmitContext high(state);

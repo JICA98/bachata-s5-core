@@ -30,20 +30,27 @@ constexpr int     kHint      = 2;
 constexpr int     kExclusive = 4;
 constexpr int     kSplit     = 8;
 constexpr int     kMaxCpus   = 64;
-constexpr int64_t kPollNs    = 4'000'000'000;
-// ADPF target: a 30 fps frame. Astro Bot gameplay runs slower, so every report asks for more.
-constexpr int64_t kHintTargetNs = 33'333'333;
+constexpr int64_t kPollNs    = 1'000'000'000;
+// ADPF target: 60 fps frame budget so the governor holds prime-core clocks high.
+constexpr int64_t kHintTargetNs = 16'666'666;
 
 struct Cpus {
 	cpu_set_t all {};
 	cpu_set_t fast {};
 	cpu_set_t rest {};
-	int       fast_count = 0;
-	long      best_khz   = 0;
+	int       fast_count        = 0;
+	long      best_khz          = 0;
 	// kSplit: the prime cluster (highest cpuinfo_max_freq) and the other cores.
 	cpu_set_t prime {};
 	cpu_set_t non_prime {};
-	int       prime_count = 0;
+	int       prime_count       = 0;
+	long      prime_max_khz     = 0;
+	long      non_prime_max_khz = 0;
+	// Dedicated 2-core pair for Front + Back (prime when prime >= non_prime, else top-2 non_prime).
+	cpu_set_t fast_pair {};
+	cpu_set_t fast_pair_rest {};
+	int       fast_pair_count   = 0;
+	uint64_t  fast_pair_mask    = 0;
 };
 
 // ADPF (API 33+), resolved at run time: the app's minSdk is 31.
@@ -131,22 +138,79 @@ Cpus ReadCpus() {
 		if (((prime >> static_cast<unsigned>(cpu)) & 1u) != 0) {
 			CPU_SET(cpu, &result.prime);
 			result.prime_count++;
+			if (freq[cpu] > result.prime_max_khz) {
+				result.prime_max_khz = freq[cpu];
+			}
 		} else {
 			CPU_SET(cpu, &result.non_prime);
+			if (freq[cpu] > result.non_prime_max_khz) {
+				result.non_prime_max_khz = freq[cpu];
+			}
 		}
 	}
+	// Never collapse cpus.fast to 1 core when >= 2 cores exist (per-core thermal steps on
+	// Snapdragon 8 Elite can leave 1 core slightly higher, which would trap both Front and Back
+	// on a single core). Include all cores within 85% of best_khz, padded to at least 2 cores.
+	const long fast_floor = best > 0 ? (best * 85) / 100 : -1;
 	for (int cpu = 0; cpu < count; cpu++) {
-		if (freq[cpu] == best && best > 0) {
+		if (freq[cpu] >= fast_floor && best > 0) {
 			CPU_SET(cpu, &result.fast);
 			result.fast_count++;
 		} else {
 			CPU_SET(cpu, &result.rest);
 		}
 	}
-	// Uniform limits: nothing to pin to.
+	while (result.fast_count < 2 && result.fast_count < count) {
+		int  best_cpu = -1;
+		long best_rem = -1;
+		for (int cpu = count - 1; cpu >= 0; --cpu) {
+			if (!CPU_ISSET(cpu, &result.fast) && freq[cpu] > best_rem) {
+				best_rem = freq[cpu];
+				best_cpu = cpu;
+			}
+		}
+		if (best_cpu < 0) break;
+		CPU_SET(best_cpu, &result.fast);
+		CPU_CLR(best_cpu, &result.rest);
+		result.fast_count++;
+	}
+	// Uniform limits: nothing to pin to for kPin.
 	if (result.fast_count == count) {
 		CPU_ZERO(&result.fast);
 		result.fast_count = 0;
+	}
+	// Build dedicated 2-core split set: prime cluster when prime is at least as fast as non_prime,
+	// else the 2 highest-frequency non_prime cores (preferring higher core indices away from IRQ cpu0).
+	CPU_ZERO(&result.fast_pair);
+	CPU_ZERO(&result.fast_pair_rest);
+	if (result.prime_count >= 2 && result.prime_max_khz >= result.non_prime_max_khz) {
+		result.fast_pair       = result.prime;
+		result.fast_pair_rest  = result.non_prime;
+		result.fast_pair_count = result.prime_count;
+		result.fast_pair_mask  = prime;
+	} else if (count >= 4) {
+		uint64_t picked = 0;
+		for (int k = 0; k < 2; ++k) {
+			int  best_cpu = -1;
+			long best_f   = -1;
+			for (int cpu = count - 1; cpu >= 0; --cpu) {
+				if ((picked & (uint64_t {1u} << cpu)) != 0u) continue;
+				if (freq[cpu] > best_f) {
+					best_f   = freq[cpu];
+					best_cpu = cpu;
+				}
+			}
+			if (best_cpu < 0) break;
+			picked |= uint64_t {1u} << best_cpu;
+			CPU_SET(best_cpu, &result.fast_pair);
+			result.fast_pair_count++;
+		}
+		for (int cpu = 0; cpu < count; ++cpu) {
+			if ((picked & (uint64_t {1u} << cpu)) == 0u) {
+				CPU_SET(cpu, &result.fast_pair_rest);
+			}
+		}
+		result.fast_pair_mask = picked;
 	}
 	result.best_khz = best;
 	return result;
@@ -233,13 +297,40 @@ void Apply(int mode) {
 	if (!CPU_EQUAL(&previous.fast, &cpus.fast) && (mode & kPin) != 0) {
 		LOGF("ThreadPlacement: fastest cores now %d at %ld kHz\n", cpus.fast_count, cpus.best_khz);
 	}
-	const bool  split = (mode & kSplit) != 0 && cpus.prime_count > 0;
-	const bool  prefer_prime = !split && (mode & kPreferPrime) != 0 && cpus.prime_count > 0;
-	const bool  pin   = !split && !prefer_prime && (mode & kPin) != 0 &&
-	                    cpus.fast_count > 0;
+	// Use dedicated 2-core split placement on the fastest cluster (prime when prime >= non_prime,
+	// else the 2 fastest non_prime cores) so Front and Back always run on 2 separate high-clock
+	// cores without preempting each other or being preempted by guest workers.
+	const bool  prime_is_fastest = cpus.prime_count > 0 &&
+	                               (cpus.prime_max_khz >= cpus.non_prime_max_khz);
+	const bool  split        = (mode & kSplit) != 0 && cpus.fast_pair_count >= 2;
+	const bool  prefer_prime = !split && (mode & kPreferPrime) != 0 && prime_is_fastest;
+	const bool  pin          = !split && !prefer_prime && (mode & kPin) != 0 &&
+	                           cpus.fast_count >= 2;
+	static int      prev_cluster_state = -1;
+	static uint64_t prev_pair_mask     = UINT64_MAX;
+	static long     prev_best_khz      = -1;
+	static long     prev_prime_khz     = -1;
+	const int       cluster_state      = (split ? 1 : 0) | (prefer_prime ? 2 : 0) | (pin ? 4 : 0);
+	if (cluster_state != prev_cluster_state || cpus.fast_pair_mask != prev_pair_mask ||
+	    cpus.best_khz != prev_best_khz || cpus.prime_max_khz != prev_prime_khz) {
+		char line[224];
+		std::snprintf(line, sizeof(line),
+		              "ThreadPlacement: cluster split=%d prefer_prime=%d pin=%d pair=0x%llx fast=%d(%ldkHz) prime=%d(%ldkHz) nonprime=%ldkHz crit=%zu\n",
+		              split ? 1 : 0, prefer_prime ? 1 : 0, pin ? 1 : 0,
+		              static_cast<unsigned long long>(cpus.fast_pair_mask),
+		              cpus.fast_count, cpus.best_khz, cpus.prime_count, cpus.prime_max_khz,
+		              cpus.non_prime_max_khz, g_critical.size());
+		Log::WriteToConsoleAndLog(line);
+		prev_cluster_state = cluster_state;
+		prev_pair_mask     = cpus.fast_pair_mask;
+		prev_best_khz      = cpus.best_khz;
+		prev_prime_khz     = cpus.prime_max_khz;
+	}
 	bool pm4_pinned = false;
 	for (const auto tid: g_critical) {
-		const bool placed = SetAffinity(tid, (split || prefer_prime) ? cpus.prime : (pin ? cpus.fast : cpus.all));
+		const cpu_set_t& target = split ? cpus.fast_pair
+		                                : (prefer_prime ? cpus.prime : (pin ? cpus.fast : cpus.all));
+		const bool placed = SetAffinity(tid, target);
 		if (tid == g_pm4_tid && prefer_prime) pm4_pinned = placed;
 	}
 	const bool reserve = ShouldReservePm4(ReservePm4(), prefer_prime, pm4_pinned,
@@ -256,7 +347,9 @@ void Apply(int mode) {
 	}
 	const bool exclusive = reserve || split || (pin && (mode & kExclusive) != 0);
 	if (exclusive || g_others_split || (g_applied_mode & (kExclusive | kSplit)) != 0) {
-		PlaceOthers(exclusive, (split || reserve) ? cpus.non_prime : cpus.rest, reserve);
+		const cpu_set_t& others = split ? cpus.fast_pair_rest
+		                                : (reserve ? cpus.non_prime : cpus.rest);
+		PlaceOthers(exclusive, others, reserve);
 	}
 	g_others_split = split || reserve;
 	const bool hint_now    = (mode & kHint) != 0;
@@ -365,7 +458,7 @@ void RegisterCurrentThread(Role role, std::string_view name) {
 		LOGF("ThreadPlacement: critical thread %d (%.*s)\n", tid, static_cast<int>(name.size()), name.data());
 		Apply(WantedMode(g_mode.load()));
 	} else if (g_others_split) {
-		SetAffinity(tid, GetCpus().non_prime);
+		SetAffinity(tid, GetCpus().fast_pair_count >= 2 ? GetCpus().fast_pair_rest : GetCpus().non_prime);
 	} else if ((g_applied_mode & (kPin | kExclusive)) == (kPin | kExclusive)) {
 		SetAffinity(tid, GetCpus().rest);
 	}

@@ -60,6 +60,7 @@ struct PreparedBindings {
 	std::vector<vk::Sampler>              samplers;
 	vk::DescriptorBufferInfo              gds {nullptr, 0, VK_WHOLE_SIZE};
 	vk::DescriptorBufferInfo              flattened_srt;
+	std::shared_ptr<const NativeSrtSnapshot> deferred_native_srt;
 	uint64_t flattened_srt_capacity = 0;
 	vk::DescriptorBufferInfo              shader_data_buffer;
 	MetadataUploadReuse                   flattened_srt_upload;

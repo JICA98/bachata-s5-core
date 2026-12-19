@@ -18,7 +18,7 @@ template<class T> T Read(RenderContext& renderer,uint64_t address) {
     // C1 explicit coherent read can occur after a prior child queued a
     // record job. The packet-entry drain alone does not cover that child.
     // Reacquire front ownership before touching the renderer cache.
-    if(!GpuPipeline::OnBack())GpuPipeline::DrainForFront(GpuPipeline::DrainCause::Other);
+    if(!GpuPipeline::OnBack())GpuPipeline::DrainForFront(GpuPipeline::DrainCause::Other, 22u);
     auto& cache=renderer.GetBufferCache();
     cache.StampPendingWrites();
     const bool pending=cache.HasPendingBackingPublication(address,sizeof(T));

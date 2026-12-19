@@ -6,6 +6,7 @@
 
 #include "common/assert.h"
 #include "common/emulatorConfig.h"
+#include "common/fastTls.h"
 #include "common/logging/log.h"
 #include "common/perfWaits.h"
 #include "common/profiler.h"
@@ -20,7 +21,10 @@
 
 namespace Libs::Graphics {
 
-static thread_local CommandScheduler* g_deferred_callback_scheduler = nullptr;
+struct DeferredCallbackSchedulerTag {};
+static inline CommandScheduler*& DeferredCallbackScheduler() noexcept {
+	return Common::FastTls::Slot<CommandScheduler*, DeferredCallbackSchedulerTag>::Get();
+}
 
 namespace {
 
@@ -107,7 +111,7 @@ vk::CommandBuffer CommandScheduler::CommandPool::Commit() {
 }
 
 bool CommandScheduler::InDeferredOperation() noexcept {
-	return g_deferred_callback_scheduler != nullptr;
+	return DeferredCallbackScheduler() != nullptr;
 }
 
 CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graphics,
@@ -140,7 +144,7 @@ void CommandScheduler::Shutdown() {
 		if (m_operation_state == OperationState::Closed) {
 			return;
 		}
-		if (g_deferred_callback_scheduler == this) {
+		if (DeferredCallbackScheduler() == this) {
 			EXIT_IF(m_operation_state == OperationState::Open);
 			// A priority callback cannot join its own runner, while a normal callback can be
 			// executing inside the shutdown owner's final PopPendingOperations. The owning
@@ -183,6 +187,9 @@ void CommandScheduler::Begin(HW::Context& registers, HW::UserConfig& user_config
 		EXIT_IF(m_operation_state != OperationState::Open);
 	}
 	m_command.Bind(registers, user_config, shaders);
+	m_front_bound_registers   = &registers;
+	m_front_bound_user_config = &user_config;
+	m_front_bound_shaders     = &shaders;
 
 	if (m_command.IsInvalid()) {
 		BeginNext();
@@ -385,11 +392,13 @@ void CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operation,
 	EXIT_IF(!operation);
 	std::unique_lock lock(m_operation_mutex);
 	if (m_operation_state == OperationState::Open) {
+		const auto op_tick = CurrentTick();
+		m_deferred_op_tick.store(op_tick, std::memory_order_release);
 		if (priority) {
-			m_priority_operations.push_back({{std::move(operation), CurrentTick()}, *priority});
+			m_priority_operations.push_back({{std::move(operation), op_tick}, *priority});
 			m_priority_outstanding.fetch_add(1, std::memory_order_release);
 		} else {
-			m_pending_operations.push({std::move(operation), CurrentTick()});
+			m_pending_operations.push({std::move(operation), op_tick});
 		}
 		lock.unlock();
 		if (priority) {
@@ -397,7 +406,7 @@ void CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operation,
 		}
 		return;
 	}
-	if (g_deferred_callback_scheduler != this) {
+	if (DeferredCallbackScheduler() != this) {
 		m_operation_available.wait(lock,
 		                           [this] { return m_operation_state == OperationState::Closed; });
 	}
@@ -445,7 +454,7 @@ void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
 }
 
 void CommandScheduler::DrainPriorityOperations() {
-	EXIT_IF(g_deferred_callback_scheduler == this);
+	EXIT_IF(DeferredCallbackScheduler() == this);
 	std::unique_lock lock(m_operation_mutex);
 	m_operation_available.wait(
 	    lock, [this] { return m_priority_operations.empty() && !m_priority_active; });
@@ -453,7 +462,7 @@ void CommandScheduler::DrainPriorityOperations() {
 
 void CommandScheduler::WaitPriorityOperations(uint64_t tick) {
 	const ::Libs::Graphics::UfcPerf::StageScope measured_stage(::Libs::Graphics::UfcPerf::Stage::Wait);
-	EXIT_IF(g_deferred_callback_scheduler == this);
+	EXIT_IF(DeferredCallbackScheduler() == this);
 	if (m_priority_outstanding.load(std::memory_order_acquire) == 0) return;
 	const UfcPerf::AttributedScoped measured(UfcPerf::Site::PriorityWait,
 	    {UfcPerf::AttributeWait(Common::PerfStats::CurrentWaitSite())});
@@ -468,10 +477,11 @@ void CommandScheduler::WaitPriorityOperations(uint64_t tick) {
 }
 
 void CommandScheduler::RunOperation(Common::UniqueFunction<void>&& operation) {
-	auto* previous                = g_deferred_callback_scheduler;
-	g_deferred_callback_scheduler = this;
+	auto& slot     = DeferredCallbackScheduler();
+	auto* previous = slot;
+	slot           = this;
 	operation();
-	g_deferred_callback_scheduler = previous;
+	slot           = previous;
 }
 
 bool CommandScheduler::IsFree(uint64_t tick) {
@@ -520,6 +530,10 @@ uint64_t CommandScheduler::SubmitInternal(SubmitInfo submit, bool wait_immediate
 	        submit.num_signal_semaphores >= SubmitInfo::MaxSemaphores);
 
 	m_command.EndRendering(PassEnd::Submit);
+	m_command.FlushPendingComputeBarrier();
+	if (m_pre_submit_flush != nullptr) {
+		m_pre_submit_flush(m_pre_submit_user);
+	}
 	if (m_host_visible_writes) {
 		// --targeted-readback reads GPU results straight from host-visible buffer memory once
 		// the writer's tick completes: make this command buffer's writes available to the host.
@@ -598,7 +612,7 @@ void CommandScheduler::QueueSubmitBatch(std::span<const PendingSubmit> batch) {
 	// host driver entry overhead ONLY when the submit thread has a backlog.
 	// Never merge different ticks into one VkSubmitInfo or move external
 	// presentation semaphores into this path: that would break guest completion.
-	constexpr size_t MaxBatch = 8;
+	constexpr size_t MaxBatch = 32;
 	EXIT_IF(batch.empty() || batch.size() > MaxBatch);
 	std::array<vk::TimelineSemaphoreSubmitInfo, MaxBatch> timeline {};
 	std::array<vk::SubmitInfo, MaxBatch> infos {};
@@ -703,7 +717,7 @@ void CommandScheduler::SubmitThread(const std::stop_token& stop) {
 		       (ds && ds[0] == '1' && ds[1] == '\0');
 	}();
 	for (;;) {
-		std::array<PendingSubmit, 8> ready {};
+		std::array<PendingSubmit, 32> ready {};
 		size_t count = 0;
 		{
 			std::unique_lock lock(m_submit_mutex);

@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_GUEST_GPU_PROCESSWATCHDOG_H_
 
 #include <array>
+#include "common/fastTls.h"
 #include <atomic>
 #include <cstdint>
 
@@ -78,9 +79,9 @@ struct PacketCounterBatch {
     }
 };
 
+struct PacketCounterBatchTag {};
 inline PacketCounterBatch& PacketCounters() noexcept {
-    static thread_local PacketCounterBatch batch;
-    return batch;
+    return Common::FastTls::Slot<PacketCounterBatch, PacketCounterBatchTag>::Get();
 }
 
 // GPU thread.

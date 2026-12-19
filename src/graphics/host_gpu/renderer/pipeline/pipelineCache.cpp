@@ -302,12 +302,13 @@ bool ReadShaderScalarMemory(void*, uint64_t address, std::span<uint32_t> values)
 }
 
 // A clean VkBuffer does not exclude a newer overlapping image. On the title's
-// coherent path, resolve ownership before accepting a CPU branch predicate.
+// coherent path, check clean ownership (including overlapping images, dirty
+// buffers, and pending Back writes) WITHOUT draining Back or stalling the GPU.
 bool ReadShaderGuestMemoryNoSync(void*, uint64_t address, std::span<uint32_t> values) {
 	if (values.empty()) return false;
 	if (DsCoherentSrtEnabled() && GuestGpu::IsGpuThread()) {
-		return Libs::LibKernel::Memory::TryReadShaderResourceBacking(
-		    address, values.data(), values.size_bytes(), true);
+		return Libs::LibKernel::Memory::TryReadCleanShaderResourceBackingNoDrain(
+		    address, values.data(), values.size_bytes());
 	}
 	return Libs::LibKernel::Memory::TryReadCleanBufferBacking(
 	    address, values.data(), values.size_bytes());
@@ -400,6 +401,59 @@ void DumpShaderSpirv(const char* stage_name, uint64_t shader_hash,
 		return;
 	}
 	file.Write(spirv.data(), spirv.size() * sizeof(uint32_t));
+}
+
+static void MaybeDumpTopShader(uint64_t hash, const char* stage_name, uint32_t user_data_count,
+                               std::span<const uint32_t> code) {
+	static const bool dump_top_shaders = [] {
+		const char* v = std::getenv("KYTY_DUMP_TOP_SHADERS");
+		return v != nullptr && v[0] == '1' && v[1] == '\0';
+	}();
+	if (__builtin_expect(!dump_top_shaders, 1)) return;
+	static constexpr std::array<uint64_t, 26> kTopShaders {
+	    0xf0c482b0b355e9deull, 0xd64d1d7f36aacbb9ull, 0xe3daeb1e7426761bull,
+	    0xe3d2d788cc44c25aull, 0x18f8bafee27872fdull, 0x16b52ec28614e020ull,
+	    0xeb6f002d68970b98ull, 0x8f52cca9ea3ba4fcull, 0x2c94b316cd9a2ecaull,
+	    0xd9a54cb7b549b1b9ull, 0x2354e3abb048c677ull, 0x50ccf7d5ad1e92d9ull,
+	    0xba9b4c16e6c5919aull, 0xceac491949d3099cull, 0x6cbfe18ea2005263ull,
+	    0x96323ca9dbe17228ull, 0xa5cc266154146c2eull, 0x278118dd0b91f45aull,
+	    0x102f0d4c553811c9ull, 0x7ab42ae21bf2d681ull, 0x78ba7ec89e620596ull,
+	    0xe5970352dd5d44e9ull, 0x64dcac494cc7242full, 0xcb3b9c1ea64fe876ull,
+	    0x3534761c4033f1e4ull, 0x06bc2150238b6244ull};
+	static std::atomic<uint64_t> dumped_mask {0};
+	static std::mutex dump_mutex;
+	static bool opened_once = false;
+	for (size_t i = 0; i < kTopShaders.size(); ++i) {
+		if (hash == kTopShaders[i]) {
+			const uint64_t bit = uint64_t {1u} << i;
+			if ((dumped_mask.fetch_or(bit, std::memory_order_relaxed) & bit) == 0u) {
+				const auto raw = std::as_bytes(code);
+				const std::lock_guard lock(dump_mutex);
+				const char* mode = opened_once ? "a" : "w";
+				opened_once      = true;
+				if (FILE* f = std::fopen("_top_shaders.txt", mode); f != nullptr) {
+					std::fprintf(f, "[DS_TOP_SHADER] hash=%016llx stage=%s ud=%u bytes=%zu\n",
+					             static_cast<unsigned long long>(hash), stage_name,
+					             user_data_count, raw.size());
+					constexpr char digits[] = "0123456789abcdef";
+					for (size_t off = 0; off < raw.size() && off < 65536u; off += 256u) {
+						char hex[513];
+						const size_t n = std::min<size_t>(256u, raw.size() - off);
+						for (size_t j = 0; j < n; ++j) {
+							const auto v = std::to_integer<unsigned>(raw[off + j]);
+							hex[j * 2]     = digits[v >> 4];
+							hex[j * 2 + 1] = digits[v & 15];
+						}
+						hex[n * 2] = '\0';
+						std::fprintf(f, "[DS_TOP_CODE] hash=%016llx off=%zu hex=%s\n",
+						             static_cast<unsigned long long>(hash), off, hex);
+					}
+					std::fclose(f);
+				}
+			}
+			break;
+		}
+	}
 }
 
 void DumpShaderOriginal(const char* stage_name, uint64_t shader_hash,
@@ -688,7 +742,10 @@ struct PipelineCache::ProgramCache {
                     execution.get_producer_sampler_mirror=Libs::LibKernel::Memory::GetProducerSamplerMirror;
                 }
                 if(DemonsMixedPixel::Consumer(resource_plan.shader_hash) && !producer_sampler_path) {
-                    if(TryMixedNative(runtime))return MatchPermutation<HasCalls>(push_data_cursor);
+                    if(TryMixedNative(runtime)) {
+                        memo.InvalidateOutput();
+                        return MatchPermutation<HasCalls>(push_data_cursor);
+                    }
                 } else if(runtime.read_clean_memory && !runtime.local_exact_memo && !resource_plan.srt_native_leaf_slots.empty() &&
                     resource_plan.shader_hash!=DemonsMaterialScalarPolicy::Shader &&
                     !ShaderDump::DsLightingCapture() && !DemonsPrelightTrace::Enabled()) {
@@ -698,6 +755,13 @@ struct PipelineCache::ProgramCache {
                         execution.can_native_word=Libs::LibKernel::Memory::CanCaptureProfiledSrtLeaf;
                         execution.capture_mixed_srt=Libs::LibKernel::Memory::CaptureProfiledShaderWords;
                     }
+                }
+                if (runtime.read_clean_memory && !execution.can_native_word &&
+                    !resource_plan.srt_deferred_leaf_slots.empty() &&
+                    GpuPipeline::Enabled() && !GpuPipeline::OnBack() &&
+                    resource_plan.shader_hash != DemonsMaterialScalarPolicy::Shader &&
+                    !ShaderDump::DsLightingCapture() && !DemonsPrelightTrace::Enabled()) {
+                    execution.can_deferred_native_word = Libs::LibKernel::Memory::CanDeferNativeShaderWord;
                 }
 				using Output = ShaderRecompiler::IR::ResourceMemo::Output;
 				static const bool retain_output = [] {
@@ -713,7 +777,7 @@ struct PipelineCache::ProgramCache {
 				                          retain ? Output::Retain : Output::Copy));
 				RememberCounterWitness();
 			}
-			return MatchPermutation<HasCalls>(push_data_cursor);
+			return MatchPermutation<HasCalls>(push_data_cursor, !HasCalls && memo.LastRetainedSpecUnchanged());
 		}
 
 		struct CounterWitness {
@@ -774,6 +838,7 @@ struct PipelineCache::ProgramCache {
 			trial.read_clean_run=nullptr;trial.read_scalar_run=nullptr;trial.compare_clean_batch=nullptr;
 			trial.read_completed_ordinary=nullptr;trial.capture_native_srt=nullptr;
 			trial.native_words=nullptr;trial.can_native_word=nullptr;
+			trial.deferred_native_words=nullptr;trial.can_deferred_native_word=nullptr;
 			trial.elide_invariant_guards=false;
 			ResourceSnapshot candidate;ResourceSpecialization candidate_spec;
 			const bool walked=MaterializeResources(resource_plan,counter_scratch,trial,candidate,candidate_spec);
@@ -874,6 +939,7 @@ struct PipelineCache::ProgramCache {
 			trial.elide_invariant_guards=false;
 			std::vector<NativeSrtWord> words;
 			trial.native_words=&words;trial.can_native_word=Libs::LibKernel::Memory::CanCaptureNativeShaderWord;
+			trial.deferred_native_words=nullptr;trial.can_deferred_native_word=nullptr;
 			ResourceSnapshot candidate;ResourceSpecialization candidate_spec;
 			const bool walked=MaterializeResources(resource_plan,mixed_scratch,trial,candidate,candidate_spec);
 			// For the newly observed shader, a native snapshot is useful only if the
@@ -912,8 +978,17 @@ struct PipelineCache::ProgramCache {
 
 		// The installed permutation for the current resources/specialization, if any.
 		template <bool HasCalls>
-		Permutation* MatchPermutation(uint32_t push_data_cursor) {
+		Permutation* MatchPermutation(uint32_t push_data_cursor, bool spec_unchanged = false) {
 			const ::Libs::Graphics::UfcPerf::StageScope measured_stage(::Libs::Graphics::UfcPerf::Stage::Variant);
+			if constexpr (!HasCalls) {
+				if (spec_unchanged && last_match < permutations.size()) {
+					const auto& layout = permutations[last_match].program.bindings;
+					if (layout.push_data_start_dword == ShaderRecompiler::IR::PushData::StartFor(
+					        push_data_cursor, layout.ShaderDataDwords())) {
+						return &permutations[last_match];
+					}
+				}
+			}
 			const auto matches = [&](const Permutation& candidate) {
 				const auto& layout = candidate.program.bindings;
 				if (layout.push_data_start_dword != ShaderRecompiler::IR::PushData::StartFor(
@@ -1393,7 +1468,7 @@ struct PipelineCache::ProgramCache {
 		}
 
 		const auto user_data = std::span(params.user_data).first(params.user_data_count);
-		if (auto* sink = WalkFan::t_walk_sink; sink != nullptr) {
+		if (auto* sink = WalkFan::WalkSinkSlot(); sink != nullptr) {
 			SubmitWalk(*sink, stage, params, input_info);
 			return {};
 		}
@@ -1429,6 +1504,7 @@ struct PipelineCache::ProgramCache {
 		    (ShaderDump::DsDecisionCapture() || DemonsDominantGeometry::Watched(params.hash))) {
 			ShaderDump::RecordDsProbeGuestCode(params.hash, params.code, stage_name);
 		}
+		MaybeDumpTopShader(params.hash, stage_name, params.user_data_count, params.code);
 		// KYTY_FAULT_TRACE: specialization readbacks below name this shader.
 		struct TraceShaderScope {
 			explicit TraceShaderScope(uint64_t hash) { Common::PerfStats::SetTraceShader(hash); }
@@ -1448,9 +1524,17 @@ struct PipelineCache::ProgramCache {
 					DemonsSrtHot::dispatch_user_data = sgprs;
 					DemonsSrtHot::dispatch_operand_count = 0;
 					DemonsSrtHot::dispatch_operands_complete = true;
+					DemonsSrtHot::g_dispatch_operands_active.store(true, std::memory_order_relaxed);
 				}
 			}
-			~DispatchInputScope() { if (active) DemonsSrtHot::dispatch_user_data = previous; }
+			~DispatchInputScope() {
+				if (active) {
+					DemonsSrtHot::dispatch_user_data = previous;
+					if (previous.empty()) {
+						DemonsSrtHot::g_dispatch_operands_active.store(false, std::memory_order_relaxed);
+					}
+				}
+			}
 		} dispatch_input {params.hash, user_data};
 		lookup_key.stage           = stage;
 		lookup_key.hash            = params.hash;
@@ -1573,10 +1657,10 @@ struct PipelineCache::ProgramCache {
 		runtime.serial_arithmetic = astro_arithmetic &&
 		    ::Common::PerformanceAdmission::IdleFront(GuestGpu::IsGpuThread(),GpuPipeline::OnBack(),
 		        GpuPipeline::Enabled(),astro_back!=nullptr,!astro_back||astro_back->Idle()) &&
-		    !WalkFan::t_prewalk && DemonsCausalMatrix::Mode() == DemonsCausalMatrix::Control &&
+		    !WalkFan::PrewalkSlot() && DemonsCausalMatrix::Mode() == DemonsCausalMatrix::Control &&
 		    !ShaderDump::DsLightingCapture() && !DemonsPrelightTrace::Enabled();
 		if (!runtime.read_clean_memory && Libs::LibKernel::Memory::UfcExactSrtSerial() &&
-            !WalkFan::t_prewalk && !ShaderDump::DsLightingCapture() && !DemonsPrelightTrace::Enabled()) {
+            !WalkFan::PrewalkSlot() && !ShaderDump::DsLightingCapture() && !DemonsPrelightTrace::Enabled()) {
             runtime.local_exact_memo = true;
             runtime.project_exact_user_data = true;
             runtime.read_clean_memory = +[](void*, uint64_t addr, std::span<uint32_t> words) {
@@ -1596,12 +1680,12 @@ struct PipelineCache::ProgramCache {
 			    !ShaderDump::DsLightingCapture() && !DemonsPrelightTrace::Enabled();
 		}
 		bool source_changed = false;
-		const bool astro_fan = WalkFan::t_prewalk != nullptr && AstroFanValidationEnabled();
+		const bool astro_fan = WalkFan::PrewalkSlot() != nullptr && AstroFanValidationEnabled();
 		// KYTY_GPU_FAN: the front's walk job for this request (the recorder takes one per request,
 		// in the front's order).
 		std::shared_ptr<WalkFan::WalkJob> prewalk;
 		auto prewalk_reason = WalkFan::Outcome::Count;
-		if (auto* list = WalkFan::t_prewalk; list != nullptr) {
+		if (auto* list = WalkFan::PrewalkSlot(); list != nullptr) {
 			prewalk = list->Next(prewalk_reason);
 			if (prewalk && (entry == programs.end() || prewalk->entry != &entry->second ||
 			                prewalk->stage != static_cast<uint32_t>(stage))) {
@@ -1622,7 +1706,7 @@ struct PipelineCache::ProgramCache {
 			if (cached.call_source) {
 				source_changed = cached.RefreshCallSource(runtime);
 				if (!source_changed) permutation = cached.FindPermutation<true>(runtime, push_data_cursor);
-			} else if (auto* list = WalkFan::t_prewalk;
+			} else if (auto* list = WalkFan::PrewalkSlot();
 			           !astro_fan && list != nullptr && prewalk_reason == WalkFan::Outcome::Rerequest &&
 			           list->Walked(&cached)) {
 				// KYTY_GPU_FAN: the same draw's re-request of an entry it already materialized.
@@ -1634,11 +1718,23 @@ struct PipelineCache::ProgramCache {
 				} else {
 					permutation = cached.FindPermutation<false>(runtime, push_data_cursor);
 				}
-				if (auto* list = WalkFan::t_prewalk; list != nullptr) list->NoteWalked(&cached);
+				if (auto* list = WalkFan::PrewalkSlot(); list != nullptr) list->NoteWalked(&cached);
 			}
 			if (permutation != nullptr) {
 				ReconcileDsMaterialScalars(entry->second.resource_plan, entry->second.resources);
-				input_info.stage = {.program = &permutation->program, .resources = &entry->second.resources};
+				if (entry->second.resource_plan.shader_hash != DemonsMaterialScalarPolicy::Shader &&
+				    GuestGpu::IsGpuThread() && !GpuPipeline::OnBack()) {
+					if (const auto& shared = entry->second.memo.LastSharedSnapshot(); shared != nullptr) {
+						GpuPipeline::NoteFrontSharedSnapshot(shared);
+						input_info.stage = {.program = &permutation->program, .resources = shared.get()};
+					} else {
+						input_info.stage = {.program = &permutation->program,
+						                    .resources = &entry->second.resources};
+					}
+				} else {
+					input_info.stage = {.program = &permutation->program,
+					                    .resources = &entry->second.resources};
+				}
 				permutation->program.bindings.AdvancePushData(push_data_cursor);
 				return permutation->handle;
 			}
@@ -2349,6 +2445,8 @@ bool PipelineCache::ReleaseDriverCacheForImageOom(CommandScheduler& scheduler) {
 }
 
 void PipelineCache::ReclaimGraphicsPipelines() {
+	m_last_gfx_valid    = false;
+	m_last_gfx_pipeline = nullptr;
 	// Called only after Finish(): no submitted or open GPU command retains these
 	// handles. Workers read shader permutations, not installed Pipeline objects.
 	// Keep the newest half (at most 128), so frequently reused states survive.
@@ -2425,6 +2523,8 @@ PipelineCache::~PipelineCache() {
 		}
 	};
 	destroy(m_graphics_pipelines);
+	m_last_gfx_valid    = false;
+	m_last_gfx_pipeline = nullptr;
 	destroy(m_compute_pipelines);
 	m_program_cache.reset();
 	if (m_driver_cache != nullptr) {
@@ -3075,7 +3175,7 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 	}
 	// A non-ready result after blocking is not a pending compiler job.
 	// Preserve the existing refusal/fallback semantics and identify it.
-	if (m_graphics_readiness.complete && !result.ready && WalkFan::t_walk_sink == nullptr) {
+	if (m_graphics_readiness.complete && !result.ready && WalkFan::WalkSinkSlot() == nullptr) {
 		static std::atomic_uint32_t refused{0};
 		const auto n = refused.fetch_add(1, std::memory_order_relaxed) + 1u;
 		if (n <= 16u || (n & (n - 1u)) == 0u)
@@ -3096,7 +3196,6 @@ ShaderProgram PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs
     if(exact_small_producer) {
         *exact_small_producer=ExactSmallProducer::MatchesCode(params.hash,params.code) &&
             DsCoherentSrtEnabled() && GuestGpu::IsGpuThread() && !input_info.async_compute &&
-            !GpuPipeline::Enabled() && !GpuPipeline::BackIfCreated() &&
             DemonsCausalMatrix::Mode()==DemonsCausalMatrix::Control &&
             !ShaderDump::DsLightingCapture() && !DemonsPrelightTrace::Enabled();
     }
@@ -3104,8 +3203,7 @@ ShaderProgram PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs
         *omitted_empty = false;
         static const bool omit_empty = DsOptionEnabled("KYTY_DS_OMIT_EMPTY_COMPUTE");
         if (omit_empty && params.hash == DemonsCounterGate::Shader && !input_info.async_compute &&
-            DsCoherentSrtEnabled() && GuestGpu::IsGpuThread() && !GpuPipeline::Enabled() &&
-            !GpuPipeline::BackIfCreated()) {
+            DsCoherentSrtEnabled() && GuestGpu::IsGpuThread()) {
             *omitted_empty = DemonsCounterGate::EmptyDispatch<ShaderBufferResource>(
                 params.hash, params.code, std::span(params.user_data).first(params.user_data_count),
                 Libs::LibKernel::Memory::TryReadCleanShaderResourceRunBacking);
@@ -3184,7 +3282,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(
 	const auto vs_id = vertex_program.id;
 	const auto ps_id = ps_active ? pixel_program.id : 0;
 
-	GraphicsPipelineKey key {};
+	GraphicsPipelineKey key;
 	for (uint32_t i = 0; i < programs.vertex.size(); i++) {
 		key.vertex_shader_ids[i] = programs.vertex[i].id;
 	}
@@ -3359,7 +3457,12 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(
 		}
 	}
 
-	return PollPipeline(m_graphics_pipelines, m_pending_graphics, key, [&] {
+	if (!coverage_replay && m_last_gfx_valid && m_last_gfx_key == key) [[likely]] {
+		m_last_gfx_pipeline->last_used = ++m_pipeline_use_clock;
+		return m_last_gfx_pipeline;
+	}
+
+	auto* result = PollPipeline(m_graphics_pipelines, m_pending_graphics, key, [&] {
 		if (graphics_debug_dump_enabled()) {
 			ShaderDbgDumpInputInfo(vs_input_info);
 			if (ps_active) {
@@ -3387,6 +3490,12 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(
 	}, /*blocking=*/m_graphics_readiness.BlockGraphicsPipeline(coverage_replay),
 	   coverage_replay ? nullptr : &command.GetContext().GetCommandScheduler(),
 	   /*optional_probe=*/coverage_replay);
+	if (!coverage_replay && result != nullptr) {
+		m_last_gfx_key.CopyActiveFrom(key);
+		m_last_gfx_pipeline = result;
+		m_last_gfx_valid    = true;
+	}
+	return result;
 }
 
 PipelineCache::Pipeline&

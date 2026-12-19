@@ -3,6 +3,7 @@
 #include "graphics/host_gpu/renderer/rpStats.h"
 
 #include "common/assert.h"
+#include "common/fastTls.h"
 #include "common/perfWaits.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
@@ -64,9 +65,12 @@ namespace {
 	// Independent square-depth scale requires a second image mask and shader ratio.
 	// Until those are available, shadows can only use the same factor as the
 	// color pass; this function still handles the separate GT depth experiment.
-	const char* setting = std::getenv("KYTY_GT_LARGE_DEPTH_HALF");
+	static const bool gt_half_env = [] {
+		const char* setting = std::getenv("KYTY_GT_LARGE_DEPTH_HALF");
+		return setting != nullptr && std::strcmp(setting, "1") == 0;
+	}();
 	bool gt_half = false;
-	if (info.extent.width >= 2048u && setting != nullptr && std::strcmp(setting, "1") == 0) {
+	if (info.extent.width >= 2048u && gt_half_env) {
 		static const bool is_gt = [] {
 			std::string title;
 			return Loader::SystemContentParamSfoGetString("TITLE_ID", &title) &&
@@ -88,8 +92,11 @@ namespace {
 	                                   info.samples, info.IsBlock())) {
 		return base;
 	}
-	const char* setting = std::getenv("KYTY_GT_HDR_HALF");
-	if (setting == nullptr || std::strcmp(setting, "1") != 0) return base;
+	static const bool gt_hdr_half_env = [] {
+		const char* setting = std::getenv("KYTY_GT_HDR_HALF");
+		return setting != nullptr && std::strcmp(setting, "1") == 0;
+	}();
+	if (!gt_hdr_half_env) return base;
 	static const bool is_gt = [] {
 		std::string title;
 		return Loader::SystemContentParamSfoGetString("TITLE_ID", &title) &&
@@ -203,25 +210,32 @@ vk::ImageAspectFlags Image::FullAspectMask(vk::Format format) noexcept {
 }
 
 namespace {
-thread_local int  t_fold_scope    = 0;
-thread_local bool t_fold_flushing = false;
+struct FoldScopeTag {};
+struct FoldFlushingTag {};
+inline int& FoldScopeDepth() noexcept {
+	return Common::FastTls::Slot<int, FoldScopeTag>::Get();
+}
+inline bool& FoldFlushing() noexcept {
+	return Common::FastTls::Slot<bool, FoldFlushingTag>::Get();
+}
 } // namespace
 
 Image::FoldScope::FoldScope() {
-	t_fold_scope++;
+	FoldScopeDepth()++;
 }
 
 Image::FoldScope::~FoldScope() {
-	t_fold_scope--;
+	FoldScopeDepth()--;
 }
 
 // Records the folded clear where the guest's clear would have run relative to this use.
 void Image::FlushFoldedClear() {
     if(rp_fold.Pending())DemonsPrelightTrace::Cache(m_scheduler.CurrentTick(),*this,"folded_clear_flush");
-	if (!rp_fold.Pending() || t_fold_flushing) {
+	auto& flushing = FoldFlushing();
+	if (!rp_fold.Pending() || flushing) {
 		return;
 	}
-	t_fold_flushing   = true;
+	flushing          = true;
 	const auto value  = rp_fold.TakeForFlush();
 	m_scheduler.EndRendering(PassEnd::ImageCopy);
 	auto command = m_scheduler.Current().Handle();
@@ -230,7 +244,7 @@ void Image::FlushFoldedClear() {
 	const vk::ImageSubresourceRange range {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
 	command.clearColorImage(backing.image, vk::ImageLayout::eTransferDstOptimal, &value, 1, &range);
 	RpStats::OnFoldFlushed();
-	t_fold_flushing = false;
+	flushing = false;
 }
 
 Image::Barriers Image::GetBarriers(vk::ImageLayout                      destination_layout,
@@ -238,7 +252,7 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
                                    vk::PipelineStageFlags2              destination_stage,
                                    std::optional<ImageSubresourceRange> range,
                                    AstroAttachmentReopen::Coverage<vk::AccessFlags2>* reopen_coverage) {
-	if (rp_fold.NeedsFlush(t_fold_scope != 0)) {
+	if (rp_fold.NeedsFlush(FoldScopeDepth() != 0)) {
 		FlushFoldedClear();
 	}
 	auto& state              = backing.state;
@@ -1070,16 +1084,18 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
 	gt_hdr_half = !info.IsDepth() && scale < Config::GetRenderScale();
 	// Capy-inspired option: scale eligible square shadow maps along with the
 	// screen render scale, using the existing single-ratio shader push data.
-	const char* shadow_choice = std::getenv("KYTY_SHADOW_SCALE");
-	const bool shadow_follow = info.IsDepth() &&
+	static const bool shadow_match_env = [] {
+		const char* shadow_choice = std::getenv("KYTY_SHADOW_SCALE");
+		return shadow_choice != nullptr && std::strcmp(shadow_choice, "match") == 0;
+	}();
+	const bool shadow_follow = shadow_match_env &&
+	                           info.IsDepth() &&
 	                           info.type == Prospero::ImageType::kColor2D &&
 	                           info.extent.depth == 1u &&
 	                           info.extent.width == info.extent.height &&
 	                           info.extent.width >= 1024u &&
 	                           info.samples == 1 && info.resources.levels == 1 &&
-	                           !info.IsBlock() && RenderScale::Active(scale) &&
-	                           shadow_choice != nullptr &&
-	                           std::strcmp(shadow_choice, "match") == 0;
+	                           !info.IsBlock() && RenderScale::Active(scale);
 	gt_large_depth_half = info.IsDepth() &&
 	                      (scale < Config::GetRenderScale() || shadow_follow) &&
 	                      (Config::GetRenderScaleFlags() & Config::RENDER_SCALE_FLAG_NO_DEPTH) == 0;

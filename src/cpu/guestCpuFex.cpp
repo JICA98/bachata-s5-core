@@ -41,6 +41,7 @@ extern char** environ;
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <iterator>
 #include <mutex>
 #include <pthread.h>
@@ -358,6 +359,19 @@ void SetupTranslatorConfig() {
 	FEXCore::Config::Set(FEXCore::Config::CONFIG_APP_FILENAME, "kyty-guest");
 	FEXCore::Config::Set(FEXCore::Config::CONFIG_APP_CONFIG_NAME, "kyty-guest");
 	FEXCore::Config::Set(FEXCore::Config::CONFIG_INTERPRETER_INSTALLED, "0");
+	if (const char* dc = std::getenv("FEX_DISKCACHE"); dc && dc[0] == '1' && dc[1] == '\0') {
+		const char* path = std::getenv("FEX_DISKCACHEPATH");
+		if (path == nullptr || path[0] == '\0') {
+			char cwd[512] {};
+			if (getcwd(cwd, sizeof(cwd)) != nullptr && cwd[0] != '\0') {
+				std::string cache_dir(cwd);
+				if (cache_dir.back() != '/') cache_dir.push_back('/');
+				cache_dir += "_FexDiskCache/";
+				FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEPATH, cache_dir);
+				std::printf("[FEX_AOT] DiskCache path=%s\n", cache_dir.c_str());
+			}
+		}
+	}
 }
 
 bool BringUpTranslator() {
@@ -449,8 +463,8 @@ bool BringUpTranslator() {
 // Frame the current call should run on: the trapped guest frame inside an HLE thunk, otherwise the
 // attached thread's own frame.
 FEXCore::Core::CpuStateFrame* CurrentFrame() {
-	if (Fex::g_hle_frame != nullptr) {
-		return Fex::g_hle_frame;
+	if (auto* hle = Fex::HleFrameSlot(); hle != nullptr) {
+		return hle;
 	}
 	if (t_attached.state == nullptr) {
 		Die("guest call on a host thread that is not attached");
@@ -590,8 +604,7 @@ void SetGuestFsBase(uint64_t base) {
 }
 
 uint64_t CallGuest(uint64_t entry, std::span<const uint64_t> int_args) {
-	if (Fex::g_hle_frame != nullptr) {
-		auto* frame = Fex::g_hle_frame;
+	if (auto* frame = Fex::HleFrameSlot(); frame != nullptr) {
 		return RunGuest(frame, frame->State.gregs[FEXCore::X86State::REG_RSP] - kRedZoneSkip, entry, int_args,
 		                FrameChain::kContinue);
 	}
@@ -602,7 +615,7 @@ uint64_t CallGuest(uint64_t entry, std::span<const uint64_t> int_args) {
 }
 
 uint64_t CallGuestOnStack(uint64_t stack_top, uint64_t entry, std::span<const uint64_t> int_args) {
-	const FrameChain chain = Fex::g_hle_frame != nullptr ? FrameChain::kContinue : FrameChain::kRoot;
+	const FrameChain chain = Fex::HleFrameSlot() != nullptr ? FrameChain::kContinue : FrameChain::kRoot;
 	return RunGuest(CurrentFrame(), stack_top - kEntryStackSlack, entry, int_args, chain);
 }
 

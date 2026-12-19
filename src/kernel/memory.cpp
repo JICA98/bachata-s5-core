@@ -8,6 +8,7 @@
 #include "kernel/memory.h"
 
 #include "common/assert.h"
+#include "common/fastTls.h"
 #include "common/logging/log.h"
 #include "common/perfStats.h"
 #include "common/perfWaits.h"
@@ -485,18 +486,41 @@ public:
 		if (virtual_addr == 0 || size == 0 || size > UINT64_MAX - virtual_addr) {
 			return 0;
 		}
-		// Lock-free hit: a committed span this thread resolved since the last edit of the map
+		// Lock-free hit: a committed span or single-page entry this thread resolved since the last edit of the map
 		// (the GPU thread's SRT walker checks every guest read here, thousands per frame).
 		const auto generation = m_generation.load(std::memory_order_acquire);
 		const bool cached     = g_range_cache.load(std::memory_order_relaxed);
-		for (const auto& span: t_committed_spans) {
-			if (!cached) {
-				break;
-			}
-			if (span.owner == this && span.generation == generation && virtual_addr >= span.begin &&
-			    virtual_addr + size <= span.end) {
+		auto& spans           = CommittedSpansSlot();
+		if (__builtin_expect(cached, 1)) {
+			const auto& first = spans[0];
+			if (__builtin_expect(first.owner == this && first.generation == generation &&
+			                     virtual_addr >= first.begin && virtual_addr + size <= first.end,
+			                     1)) {
 				return size;
 			}
+			for (size_t i = 1; i < spans.size(); ++i) {
+				const auto& span = spans[i];
+				if (span.owner == this && span.generation == generation && virtual_addr >= span.begin &&
+				    virtual_addr + size <= span.end) {
+					std::swap(spans[0], spans[i]);
+					return size;
+				}
+			}
+		}
+		struct MappedPageCache {
+			const VirtualRanges* owner      = nullptr;
+			uint64_t             generation = 0;
+			std::array<uint64_t, 1024> pages {};
+		};
+		struct MappedPageCacheTag {};
+		const bool single_page = (virtual_addr & 4095u) + size <= 4096u;
+		const uint64_t page    = virtual_addr & ~uint64_t {4095};
+		const size_t   slot    = static_cast<size_t>((page >> 12u) ^ (page >> 22u)) & 1023u;
+		auto& pcache           = Common::FastTls::Slot<MappedPageCache, MappedPageCacheTag>::Get();
+		if (__builtin_expect(cached && single_page && pcache.owner == this && pcache.generation == generation &&
+		                     pcache.pages[slot] == page,
+		                     1)) {
+			return size;
 		}
 
 		Common::LockGuard lock(m_mutex);
@@ -522,8 +546,19 @@ public:
 			++vma;
 		}
 		// Remember the committed span (most recent first); edits bump the generation under the lock.
-		t_committed_spans[1] = t_committed_spans[0];
-		t_committed_spans[0] = {this, m_generation.load(std::memory_order_relaxed), span_begin, span_end};
+		for (size_t i = spans.size() - 1; i > 0; --i) {
+			spans[i] = spans[i - 1];
+		}
+		const auto cur_gen = m_generation.load(std::memory_order_relaxed);
+		spans[0] = {this, cur_gen, span_begin, span_end};
+		if (cached && single_page && clamped_size == size && page >= span_begin && page + 4096u <= span_end) {
+			if (pcache.owner != this || pcache.generation != cur_gen) {
+				pcache.pages.fill(0);
+				pcache.owner      = this;
+				pcache.generation = cur_gen;
+			}
+			pcache.pages[slot] = page;
+		}
 
 		return clamped_size;
 	}
@@ -713,7 +748,10 @@ private:
 		uint64_t             begin      = 0;
 		uint64_t             end        = 0;
 	};
-	static thread_local std::array<CommittedSpan, 2> t_committed_spans;
+	struct CommittedSpansTag {};
+	static std::array<CommittedSpan, 16>& CommittedSpansSlot() noexcept {
+		return Common::FastTls::Slot<std::array<CommittedSpan, 16>, CommittedSpansTag>::Get();
+	}
 
 	RangeMap              m_ranges;
 	Common::Mutex         m_mutex;
@@ -721,8 +759,6 @@ private:
 	uint64_t              m_cpu_page_table_entries = 0;
 	uint64_t              m_gpu_page_table_entries = 0;
 };
-
-thread_local std::array<VirtualRanges::CommittedSpan, 2> VirtualRanges::t_committed_spans {};
 
 #if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
 static uint32_t g_test_physical_memory_unmaps_before_failure = UINT32_MAX;
@@ -1247,8 +1283,9 @@ static void ReadGuestForSrt(uint64_t vaddr, void* data, size_t size) {
 // A shared negative proof for both the strict and memo readers. This is
 // classification only: every success still reads the current guest backing
 // under its mapping lock. The regular coherent path handles all refusals.
-static bool ProveSrtCleanPage(Graphics::RenderContext& renderer, uint64_t address,uint64_t size,
-                              bool ufc_exact=false) {
+struct SrtCleanPageProofTag {};
+static Graphics::SrtCleanPageProof::Entry* ProveSrtCleanPageEntry(
+    Graphics::RenderContext& renderer, uint64_t address, uint64_t size, bool ufc_exact = false) {
     static const bool enabled = [] {
         const char* option = std::getenv("KYTY_DS_SRT_PAGE_PROOF");
         const char* exact = std::getenv("KYTY_DS_SRT_EXACT");
@@ -1263,36 +1300,73 @@ static bool ProveSrtCleanPage(Graphics::RenderContext& renderer, uint64_t addres
     const auto* back=Graphics::GpuPipeline::BackIfCreated();
     // UFC's exact caller has already established idle serial ownership. The
     // auto pipeline may leave an allocated but drained record worker behind.
-    // DS retains its original no-back-worker restriction.
-    if ((!enabled && !ufc_exact) || size == 0 || size > Page - (address & (Page-1)) ||
-        !::Common::PerformanceAdmission::CleanPageOwner(ufc_exact,back!=nullptr,!back||back->Idle())) return false;
+    // Under KYTY_GPU_PIPELINE, DS Front proves clean pages whenever no queued
+    // compute/buffer-writing Back job is pending (epochs/untouched/image overlap
+    // are all atomic or mutex-protected).
     const auto page = address & ~(Page-1);
+    const bool ds_pipe_clean = enabled && !ufc_exact && !Graphics::GpuPipeline::OnBack() &&
+        !Graphics::GpuPipeline::MayHavePendingWrite(page, Page);
+    if ((!enabled && !ufc_exact) || size == 0 || size > Page - (address & (Page-1)) ||
+        (!ds_pipe_clean &&
+         !::Common::PerformanceAdmission::CleanPageOwner(ufc_exact,back!=nullptr,!back||back->Idle()))) return nullptr;
     auto& buffers = renderer.GetBufferCache();
     auto& images = renderer.GetTextureCache();
     static const bool local_epochs = Graphics::BufferCache::LocalDirtyProofEnabled();
     const auto buffer_epoch = [&] { return local_epochs ? buffers.DirtyProofEpoch(page) : buffers.DirtyTopologyEpoch(); };
     const auto be = buffer_epoch();
     const auto ie = images.ImageRegistrationEpoch();
-    static thread_local Graphics::SrtCleanPageProof proof;
-    if (!proof.ProveCold(page, be, ie, [&] {
-        // Scope the no-history certificate to the serial path; both sticky
-        // filters are conservative, never return a cached guest value.
-        return !Graphics::GpuPipeline::Enabled() && IsGpuAddressRange(page,Page) &&
+    auto& proof = Common::FastTls::Slot<Graphics::SrtCleanPageProof, SrtCleanPageProofTag>::Get();
+    auto* entry = proof.ProveColdEntry(page, be, ie, [&] {
+        // Scope the no-history certificate to the serial path or pipeline with zero pending writes;
+        // both sticky filters are conservative, never return a cached guest value.
+        return (!Graphics::GpuPipeline::Enabled() || ds_pipe_clean) && IsGpuAddressRange(page,Page) &&
             buffers.NeverTouchedForSrt(page,Page) && images.NeverTouchedForSrt(page,Page);
     }, [&] {
         return IsGpuAddressRange(page, Page) && !buffers.HasGpuDirtyBytes(page, Page) &&
             !images.HasCachedImageOverlap(page, Page) &&
             be == buffer_epoch() && ie == images.ImageRegistrationEpoch();
-    })) return false;
-    // No queued publication may masquerade as clean backing. Keep the
-    // original mapping proof and don't reuse a proof across a topology change.
-    if (buffers.HasPendingBackingPublication(address, size) ||
-        be != buffer_epoch() || ie != images.ImageRegistrationEpoch()) return false;
-    return true;
+    });
+    if (!entry) return nullptr;
+    // Fast path: when no async backing publications are queued, skip the mutex-protected scan.
+    if (__builtin_expect(buffers.HasAnyPendingBackingPublication(), 0) &&
+        buffers.HasPendingBackingPublication(address, size)) return nullptr;
+    if (be != buffer_epoch() || ie != images.ImageRegistrationEpoch()) return nullptr;
+    return entry;
+}
+
+static bool ProveSrtCleanPage(Graphics::RenderContext& renderer, uint64_t address,uint64_t size,
+                              bool ufc_exact=false) {
+    return ProveSrtCleanPageEntry(renderer, address, size, ufc_exact) != nullptr;
 }
 
 static bool TryReadSrtCleanPage(Graphics::RenderContext& renderer,uint64_t address,void* data,uint64_t size) {
-    if(!data||!ProveSrtCleanPage(renderer,address,size))return false;
+    if (!data) return false;
+    auto* entry = ProveSrtCleanPageEntry(renderer, address, size);
+    if (!entry) return false;
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+    if (g_guest_address_space != nullptr) {
+        const uint64_t page = address & ~uint64_t{4095};
+        const uint64_t seq  = g_guest_address_space->BackingSeqlock();
+        if ((seq & 1u) == 0u) {
+            if (entry->host_ptr == nullptr || entry->backing_seq != seq) {
+                uint64_t resolved_seq = 0;
+                const auto* ptr = g_guest_address_space->TryResolveBackingPage(page, resolved_seq);
+                if (ptr != nullptr) {
+                    entry->host_ptr    = ptr;
+                    entry->backing_seq = resolved_seq;
+                }
+            }
+            if (entry->host_ptr != nullptr && entry->backing_seq == seq) {
+                std::memcpy(data, entry->host_ptr + (address & 4095u), size);
+                std::atomic_thread_fence(std::memory_order_acquire);
+                if (g_guest_address_space->BackingSeqlock() == seq) {
+                    Graphics::UfcPerf::NoteFastPath(Graphics::UfcPerf::FastPath::SrtCleanPageProof);
+                    return true;
+                }
+            }
+        }
+    }
+#endif
     const bool read=TryReadBacking(address,data,size);
     if(read)Graphics::UfcPerf::NoteFastPath(Graphics::UfcPerf::FastPath::SrtCleanPageProof);
     return read;
@@ -1315,11 +1389,26 @@ bool TryReadShaderResourceBacking(uint64_t vaddr, void* data, uint64_t size,
 	if (image_sync && size != 0 && size <= 64u && g_gpu_resources != nullptr &&
 	    Graphics::GuestGpu::IsGpuThread() && IsGpuAddressRange(vaddr, size)) {
 		auto& renderer = GetGpuResources();
+		if (!Graphics::GpuPipeline::OnBack() &&
+		    Graphics::GpuPipeline::MayHavePendingWrite(vaddr, size)) {
+			Graphics::GpuPipeline::DrainForFront(Graphics::GpuPipeline::DrainCause::Other, 1u);
+		}
 		if (TryReadSrtCleanPage(renderer, vaddr, data, size)) return true;
 		auto& buffers = renderer.GetBufferCache();
 		const auto dirty_generation = buffers.GpuDirtyGeneration();
 		if (buffers.HasGpuDirtyBytes(vaddr, size)) {
+			if (data && (buffers.TryReadStreamOverlay(vaddr, data, size) ||
+			             buffers.TryReadLargeExactCopy(vaddr, data, size))) {
+				return true;
+			}
+			if (!Graphics::GpuPipeline::OnBack() &&
+			    Graphics::GpuPipeline::HasPendingComputeWrites()) {
+				Graphics::GpuPipeline::DrainForFront(Graphics::GpuPipeline::DrainCause::Other, 2u);
+			}
 			if (buffers.TryReadExactProducer(vaddr, data, size, Common::PerfStats::CurrentTraceShader())) return true;
+			if (!Graphics::GpuPipeline::OnBack()) {
+				Graphics::GpuPipeline::DrainForFront(Graphics::GpuPipeline::DrainCause::Other, 3u);
+			}
 			const Graphics::UfcPerf::ScopedDownloadOrigin origin(
 			    read_mode == ShaderResourceRead::OrdinaryScalar ?
 			        Graphics::UfcPerf::DownloadOrigin::SrtScalar : Graphics::UfcPerf::DownloadOrigin::SrtPublish);
@@ -1416,20 +1505,107 @@ bool TryReadCleanShaderResourceBacking(uint64_t vaddr, void* data, uint64_t size
     vaddr = folded;
     if (!IsGpuAddressRange(vaddr, size)) return false;
     auto& renderer = GetGpuResources();
+    if (!Graphics::GpuPipeline::OnBack() &&
+        Graphics::GpuPipeline::MayHavePendingWrite(vaddr, size)) {
+        Graphics::GpuPipeline::DrainForFront(Graphics::GpuPipeline::DrainCause::Other, 4u);
+    }
     if (TryReadSrtCleanPage(renderer, vaddr, data, size)) return true;
     auto& buffers = renderer.GetBufferCache();
     const auto generation = buffers.GpuDirtyGeneration();
     if (buffers.HasGpuDirtyBytes(vaddr, size)) {
+        // Stream overlays & large exact copies are protected by fast bloom + lock/seqlock,
+        // and MayHavePendingWrite(vaddr, size) already drained any queued Back writer to this span.
+        if (data && (buffers.TryReadStreamOverlay(vaddr, data, size) ||
+                     buffers.TryReadLargeExactCopy(vaddr, data, size))) {
+            return true;
+        }
+        if (!Graphics::GpuPipeline::OnBack() &&
+            Graphics::GpuPipeline::HasPendingComputeWrites()) {
+            Graphics::GpuPipeline::DrainForFront(Graphics::GpuPipeline::DrainCause::Other, 5u);
+        }
         // Replay from the current exact SRT view, not stale guest backing.
-        if(data)if(const auto* exact=buffers.ExactProducerMirrorBytes(vaddr,size)) {
-            std::memcpy(data,exact,size);return true;
+        if (data) {
+            if (buffers.TryReadStreamOverlay(vaddr, data, size)) {
+                return true;
+            }
+            if (const auto* exact = buffers.ExactProducerMirrorBytes(vaddr, size)) {
+                std::memcpy(data, exact, size);
+                return true;
+            }
+            if (buffers.TryReadLargeExactCopy(vaddr, data, size)) {
+                return true;
+            }
         }
         return false;
     }
     if (buffers.HasPendingBackingPublication(vaddr,size) ||
-        renderer.GetTextureCache().HasCachedImageOverlap(vaddr, size) ||
-        generation != buffers.GpuDirtyGeneration()) return false;
+        renderer.GetTextureCache().HasCachedImageOverlap(vaddr, size)) return false;
+    if (generation != buffers.GpuDirtyGeneration() &&
+        (buffers.HasGpuDirtyBytes(vaddr, size) ||
+         buffers.HasPendingBackingPublication(vaddr, size) ||
+         renderer.GetTextureCache().HasCachedImageOverlap(vaddr, size))) return false;
     return TryReadBacking(vaddr, data, size);
+}
+
+bool TryReadCleanShaderResourceBackingNoDrain(uint64_t vaddr, void* data, uint64_t size) {
+    const ::Libs::Graphics::UfcPerf::StageScope measured_stage(::Libs::Graphics::UfcPerf::Stage::CoherentRead);
+    uint64_t folded = 0;
+    if (g_gpu_resources == nullptr || !Graphics::GuestGpu::IsGpuThread() ||
+        size == 0 || size > 64 || !Kernel::AddressFold::FoldSpan(vaddr, size, &folded)) return false;
+    vaddr = folded;
+    if (!IsGpuAddressRange(vaddr, size)) return false;
+    auto& renderer = GetGpuResources();
+    // Never drain Front->Back for a branch predicate: if a queued Back job may write this span,
+    // treat the branch condition as unknown so both successors are conservatively collected and
+    // the GPU evaluates the live condition without stalling.
+    if (!Graphics::GpuPipeline::OnBack() &&
+        Graphics::GpuPipeline::MayHavePendingWrite(vaddr, size)) {
+        return false;
+    }
+    if (TryReadSrtCleanPage(renderer, vaddr, data, size)) return true;
+    auto& buffers = renderer.GetBufferCache();
+    const auto generation = buffers.GpuDirtyGeneration();
+    if (buffers.HasGpuDirtyBytes(vaddr, size)) {
+        if (data && (buffers.TryReadStreamOverlay(vaddr, data, size) ||
+                     buffers.TryReadLargeExactCopy(vaddr, data, size))) {
+            return true;
+        }
+        return false;
+    }
+    if (buffers.HasPendingBackingPublication(vaddr, size) ||
+        renderer.GetTextureCache().HasCachedImageOverlap(vaddr, size)) return false;
+    if (generation != buffers.GpuDirtyGeneration() &&
+        (buffers.HasGpuDirtyBytes(vaddr, size) ||
+         buffers.HasPendingBackingPublication(vaddr, size) ||
+         renderer.GetTextureCache().HasCachedImageOverlap(vaddr, size))) return false;
+    return TryReadBacking(vaddr, data, size);
+}
+
+bool CanDeferNativeShaderWord(uint64_t guest) {
+    uint64_t folded = 0;
+    if (g_gpu_resources == nullptr || !Graphics::GuestGpu::IsGpuThread() ||
+        (guest & 3u) != 0u || !Kernel::AddressFold::FoldSpan(guest, 4u, &folded)) return false;
+    if (!IsGpuAddressRange(folded, 4u)) return false;
+    auto& renderer = GetGpuResources();
+    // If Back already has an explicit ranged write queued for this word, defer resolution to Back
+    // so Front neither drains Back nor stalls the GPU.
+    if (!Graphics::GpuPipeline::OnBack() &&
+        Graphics::GpuPipeline::MayHavePendingRangedWrite(folded, 4u)) {
+        return !renderer.GetTextureCache().HasCachedImageOverlap(folded, 4u);
+    }
+    auto& buffers = renderer.GetBufferCache();
+    if (!buffers.HasGpuDirtyBytes(folded, 4u)) return false;
+    // If already readable without waiting via stream overlay or large exact copy, keep on fast CPU path.
+    uint32_t tmp = 0;
+    if (buffers.TryReadStreamOverlay(folded, &tmp, 4u) ||
+        buffers.TryReadLargeExactCopy(folded, &tmp, 4u)) {
+        return false;
+    }
+    if (buffers.HasPendingBackingPublication(folded, 4u) ||
+        renderer.GetTextureCache().HasCachedImageOverlap(folded, 4u)) {
+        return false;
+    }
+    return true;
 }
 
 bool TryReadCleanShaderResourceRunBacking(uint64_t vaddr, void* data, uint64_t size) {
@@ -1440,18 +1616,28 @@ bool TryReadCleanShaderResourceRunBacking(uint64_t vaddr, void* data, uint64_t s
     vaddr = folded;
     if (!IsGpuAddressRange(vaddr, size) || (vaddr & 4095u) + size > 4096u) return false;
     auto& renderer = GetGpuResources();
+    if (!Graphics::GpuPipeline::OnBack() &&
+        Graphics::GpuPipeline::MayHavePendingWrite(vaddr, size)) {
+        // Optimistic clean-run batch: refuse without draining Back so the caller falls back
+        // to per-slot evaluation (where deferred GPU leaves avoid draining altogether).
+        return false;
+    }
     if (TryReadSrtCleanPage(renderer, vaddr, data, size)) return true;
     auto& buffers = renderer.GetBufferCache();
     const auto generation = buffers.GpuDirtyGeneration();
     if (buffers.HasGpuDirtyBytes(vaddr, size)) {
-        if(data)if(const auto* exact=buffers.ExactProducerMirrorBytes(vaddr,size)) {
-            std::memcpy(data,exact,size);return true;
+        if (data && (buffers.TryReadStreamOverlay(vaddr, data, size) ||
+                     buffers.TryReadLargeExactCopy(vaddr, data, size))) {
+            return true;
         }
         return false;
     }
     if (buffers.HasPendingBackingPublication(vaddr, size) ||
-        renderer.GetTextureCache().HasCachedImageOverlap(vaddr, size) ||
-        generation != buffers.GpuDirtyGeneration()) return false;
+        renderer.GetTextureCache().HasCachedImageOverlap(vaddr, size)) return false;
+    if (generation != buffers.GpuDirtyGeneration() &&
+        (buffers.HasGpuDirtyBytes(vaddr, size) ||
+         buffers.HasPendingBackingPublication(vaddr, size) ||
+         renderer.GetTextureCache().HasCachedImageOverlap(vaddr, size))) return false;
     // TryReadBacking validates every mapping under its shared map lock before
     // any copy. A refused union therefore has no readback/publication effects;
     // the scalar matcher may safely try just the original logged fragments.
@@ -1512,7 +1698,15 @@ bool TryReadExactMatrixRunBacking(uint64_t vaddr, void* data, uint64_t size) {
            Common::PerfStats::CurrentPm4Opcode(),folded,size) ||
        !IsGpuAddressRange(folded,size) || !IsMappedRange(vaddr,size)) return false;
     auto& buffers=GetGpuResources().GetBufferCache();
+    if(!Graphics::GpuPipeline::OnBack() &&
+       Graphics::GpuPipeline::MayHavePendingWrite(folded, size))
+        Graphics::GpuPipeline::DrainForFront(Graphics::GpuPipeline::DrainCause::Other, 6u);
     if(!buffers.HasGpuDirtyBytes(folded,size))return false;
+    if(buffers.TryReadStreamOverlay(folded,data,size) ||
+       buffers.TryReadLargeExactCopy(folded,data,size)) return true;
+    if(!Graphics::GpuPipeline::OnBack() &&
+       Graphics::GpuPipeline::HasPendingComputeWrites())
+        Graphics::GpuPipeline::DrainForFront(Graphics::GpuPipeline::DrainCause::Other, 7u);
     return buffers.TryReadExactProducer(folded,data,size,Common::PerfStats::CurrentTraceShader(),true);
 }
 
@@ -1522,29 +1716,79 @@ bool TryReadExactMatrixRunBacking(uint64_t vaddr, void* data, uint64_t size) {
     const ::Libs::Graphics::UfcPerf::StageScope measured_stage(::Libs::Graphics::UfcPerf::Stage::CoherentRead);
     const bool ufc=UfcExactSrtSerial();
     if(!plan.valid||!g_gpu_resources||!g_guest_address_space||!g_virtual_ranges||
-       !Graphics::GuestGpu::IsGpuThread()||Graphics::GpuPipeline::Enabled()||
-       (!ufc&&Graphics::GpuPipeline::BackIfCreated()!=nullptr))return Result::Refused;
+       !Graphics::GuestGpu::IsGpuThread())return Result::Refused;
     auto& renderer=GetGpuResources();auto& buffers=renderer.GetBufferCache();
+    if(!Graphics::GpuPipeline::OnBack() &&
+       Graphics::GpuPipeline::HasPendingComputeWrites()) {
+        bool need_drain = false;
+        for (const auto& group : plan.groups) {
+            uint64_t addr = 0;
+            if (!group.bytes || !Kernel::AddressFold::FoldSpan(group.address, group.bytes, &addr) ||
+                Graphics::GpuPipeline::MayHavePendingWrite(addr, group.bytes)) {
+                need_drain = true;
+                break;
+            }
+        }
+        if (need_drain) {
+            Graphics::GpuPipeline::DrainForFront(Graphics::GpuPipeline::DrainCause::Other, 8u);
+        }
+    }
     auto& images=renderer.GetTextureCache();
     const auto generation=buffers.GpuDirtyGeneration();
     const auto image_epoch=images.ImageRegistrationEpoch();
     const auto mapping_epoch=g_virtual_ranges->MappingGeneration();
     if(plan.groups.size()>Plan::MaxParts)return Result::Refused;
-    // One pointer per group, not a copy or allocation per DWORD. The serial
-    // renderer cannot mutate its records while the backing comparator runs.
+    // One pointer per group, not a copy or allocation per DWORD. Stream overlays and
+    // large exact copies copy into a small stack scratch buffer lock-safely without draining Back.
     std::array<const uint8_t*,Plan::MaxParts> exact_groups;
+    std::array<uint8_t, 4096> overlay_scratch;
+    size_t scratch_off = 0;
     size_t group_index=0;
     bool have_exact=false;
     Graphics::ExactSmallProducer::MappingStamp exact_mapping{};
     // Prove ownership before taking the backing lock: never acquire renderer
     // locks from within that lock. No guest bytes are retained between calls.
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+    const uint64_t fast_seq = g_guest_address_space->BackingSeqlock();
+    bool all_fast = !ufc && ((fast_seq & 1u) == 0u);
+#else
+    constexpr bool all_fast = false;
+#endif
+    const auto drop_fast = [&]() noexcept {
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+        if (all_fast) {
+            all_fast = false;
+            for (size_t k = 0; k < group_index; ++k) exact_groups[k] = nullptr;
+        }
+#endif
+    };
     for(const auto& group:plan.groups){
         uint64_t address=0;
         if(!group.bytes||group.bytes>4096||
            !Kernel::AddressFold::FoldSpan(group.address,group.bytes,&address)||
            !IsGpuAddressRange(address,group.bytes)||
-           (address&4095u)+group.bytes>4096u||
-           !IsMappedRange(group.address,group.bytes))return Result::Refused;
+           (address&4095u)+group.bytes>4096u)return Result::Refused;
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+        if (all_fast) {
+            if (auto* entry = ProveSrtCleanPageEntry(renderer, address, group.bytes); entry != nullptr) {
+                if (entry->host_ptr == nullptr || entry->backing_seq != fast_seq) {
+                    uint64_t resolved_seq = 0;
+                    const auto* ptr = g_guest_address_space->TryResolveBackingPage(
+                        address & ~uint64_t {4095}, resolved_seq);
+                    if (ptr != nullptr) {
+                        entry->host_ptr    = ptr;
+                        entry->backing_seq = resolved_seq;
+                    }
+                }
+                if (entry->host_ptr != nullptr && entry->backing_seq == fast_seq) {
+                    exact_groups[group_index++] = entry->host_ptr + (address & 4095u);
+                    continue;
+                }
+            }
+            drop_fast();
+        }
+#endif
+        if(!IsMappedRange(group.address,group.bytes))return Result::Refused;
         const uint8_t* exact=nullptr;
         if(ufc) {
             // Reuse the same negative page proof as the UFC scalar reader.
@@ -1559,19 +1803,57 @@ bool TryReadExactMatrixRunBacking(uint64_t vaddr, void* data, uint64_t size) {
                 return Result::Refused;
         } else if(!ProveSrtCleanPage(renderer,address,group.bytes)) {
             if(buffers.HasGpuDirtyBytes(address,group.bytes)) {
-                Graphics::ExactSmallProducer::MappingStamp stamp{};
-                exact=buffers.ExactProducerMirrorBytes(address,group.bytes,&stamp);
-                if(!exact || (have_exact && !(stamp==exact_mapping)))return Result::Refused;
-                exact_mapping=stamp;have_exact=true;
+                bool from_overlay = false;
+                if (scratch_off + group.bytes <= overlay_scratch.size()) {
+                    uint8_t* dst = overlay_scratch.data() + scratch_off;
+                    if (buffers.TryReadStreamOverlay(address, dst, group.bytes) ||
+                        buffers.TryReadLargeExactCopy(address, dst, group.bytes)) {
+                        Graphics::ExactSmallProducer::MappingStamp stamp{};
+                        if (!GetShaderResourceMappingStamp(stamp.backing, stamp.virtual_mapping)) {
+                            return Result::Refused;
+                        }
+                        if (have_exact && !(stamp == exact_mapping)) return Result::Refused;
+                        exact_mapping = stamp;
+                        have_exact    = true;
+                        exact         = dst;
+                        scratch_off  += group.bytes;
+                        from_overlay  = true;
+                    }
+                }
+                if (!from_overlay) {
+                    if (!Graphics::GpuPipeline::OnBack() &&
+                        Graphics::GpuPipeline::HasPendingComputeWrites()) {
+                        Graphics::GpuPipeline::DrainForFront(Graphics::GpuPipeline::DrainCause::Other, 9u);
+                    }
+                    Graphics::ExactSmallProducer::MappingStamp stamp{};
+                    exact=buffers.ExactProducerMirrorBytes(address,group.bytes,&stamp);
+                    if(!exact || (have_exact && !(stamp==exact_mapping)))return Result::Refused;
+                    exact_mapping=stamp;have_exact=true;
+                }
             } else if(buffers.HasPendingBackingPublication(address,group.bytes) ||
                       images.HasCachedImageOverlap(address,group.bytes))return Result::Refused;
         }
         exact_groups[group_index++]=exact;
     }
     const auto unchanged=[&]{
-        if(generation!=buffers.GpuDirtyGeneration() ||
-           image_epoch!=images.ImageRegistrationEpoch() ||
+        if(image_epoch!=images.ImageRegistrationEpoch() ||
            mapping_epoch!=g_virtual_ranges->MappingGeneration())return false;
+        if(generation!=buffers.GpuDirtyGeneration()) {
+            // Parallel Back draws/dispatches bump the global dirty generation on unrelated
+            // buffers. When all groups were read from clean guest backing (!have_exact), re-verify
+            // that none of plan.groups became GPU-dirty, overlay-written, or image-aliased.
+            if(have_exact)return false;
+            for(const auto& group:plan.groups) {
+                uint64_t address=0;
+                if(!Kernel::AddressFold::FoldSpan(group.address,group.bytes,&address) ||
+                   buffers.HasGpuDirtyBytes(address,group.bytes) ||
+                   buffers.MayHaveStreamOverlay(address,group.bytes) ||
+                   buffers.HasPendingBackingPublication(address,group.bytes) ||
+                   images.HasCachedImageOverlap(address,group.bytes) ||
+                   renderer.GetCommandScheduler().HasOutstandingPriorityBackingWrite(address,group.bytes))
+                    return false;
+            }
+        }
         if(ufc) {
             if(!UfcExactSrtSerial())return false;
             for(const auto& group:plan.groups) {
@@ -1587,6 +1869,21 @@ bool TryReadExactMatrixRunBacking(uint64_t vaddr, void* data, uint64_t size) {
         return GetShaderResourceMappingStamp(current.backing,current.virtual_mapping) &&
             current==exact_mapping;
     };
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+    if (all_fast) {
+        size_t gi = 0;
+        const auto fast_res = ::Common::SrtBatchCompare::Compare(
+            plan, expected, [&](uint64_t, uint32_t) noexcept { return exact_groups[gi++]; });
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (g_guest_address_space->BackingSeqlock() == fast_seq && unchanged()) {
+            return fast_res;
+        }
+        drop_fast();
+        for (const auto& group : plan.groups) {
+            if (!IsMappedRange(group.address, group.bytes)) return Result::Refused;
+        }
+    }
+#endif
     if(!unchanged())return Result::Refused;
     const auto result=have_exact
         ? g_guest_address_space->CompareSrtBacking(plan,expected,std::span(exact_groups).first(group_index))
@@ -1605,8 +1902,21 @@ static bool ReadCompletedShaderResourceBacking(uint64_t vaddr, void* data, uint6
 	// buffer-only case is equivalent to a pure, non-publishing comparison.
 	if (renderer.GetTextureCache().HasCachedImageOverlap(folded, size)) return false;
     auto& buffers = renderer.GetBufferCache();
-    if (buffers.HasGpuDirtyBytes(folded, size) &&
-        buffers.TryReadExactProducer(folded, data, size, Common::PerfStats::CurrentTraceShader())) return true;
+    if (!Graphics::GpuPipeline::OnBack() &&
+        Graphics::GpuPipeline::MayHavePendingWrite(folded, size))
+        Graphics::GpuPipeline::DrainForFront(Graphics::GpuPipeline::DrainCause::Other, 10u);
+    if (buffers.HasGpuDirtyBytes(folded, size)) {
+        if (data && (buffers.TryReadStreamOverlay(folded, data, size) ||
+                     buffers.TryReadLargeExactCopy(folded, data, size))) {
+            return true;
+        }
+        if (!Graphics::GpuPipeline::OnBack() &&
+            Graphics::GpuPipeline::HasPendingComputeWrites())
+            Graphics::GpuPipeline::DrainForFront(Graphics::GpuPipeline::DrainCause::Other, 11u);
+        if (buffers.TryReadExactProducer(folded, data, size, Common::PerfStats::CurrentTraceShader())) return true;
+        if (!Graphics::GpuPipeline::OnBack())
+            Graphics::GpuPipeline::DrainForFront(Graphics::GpuPipeline::DrainCause::Other, 12u);
+    }
 	return buffers.TryReadShaderBytesBeforePagePublication(folded, data, size, false, mixed_trial);
 }
 
@@ -1619,6 +1929,8 @@ bool TryReadCompletedMeasuredIndirectSrtRunBacking(uint64_t vaddr, void* data, u
         Graphics::MeasuredIndirectRead::CompletedRunTarget(Common::PerfStats::CurrentPm4Opcode(),
             Common::PerfStats::CurrentTraceShader(),folded,size)==UINT32_MAX ||
         !IsMappedRange(vaddr,size)) return false;
+    if (!Graphics::GpuPipeline::OnBack())
+        Graphics::GpuPipeline::DrainForFront(Graphics::GpuPipeline::DrainCause::Other, 13u);
     return GetGpuResources().GetBufferCache().TryReadMeasuredIndirectSrt(folded,data,size,true,true);
 }
 
@@ -1638,9 +1950,10 @@ std::shared_ptr<const Graphics::NativeSrtSnapshot> CaptureNativeShaderTable(uint
 
 const char* DeferredDsCounterRefusal(const Graphics::ShaderRecompiler::IR::CompiledShaderInfo& program,
         const Graphics::ShaderRecompiler::IR::ResourceSnapshot& snapshot,uint64_t counter) {
-    if(!g_gpu_resources||!Graphics::GuestGpu::IsGpuThread()||
-       Graphics::GpuPipeline::Enabled()||Graphics::GpuPipeline::BackIfCreated()!=nullptr)
+    if(!g_gpu_resources||!Graphics::GuestGpu::IsGpuThread())
         return "thread";
+    if (!Graphics::GpuPipeline::OnBack())
+        Graphics::GpuPipeline::DrainForFront(Graphics::GpuPipeline::DrainCause::Other, 14u);
     return Graphics::DeferredDsCounterRefusal(GetGpuResources(),program,snapshot,counter);
 }
 bool CanCaptureNativeShaderWord(uint64_t guest) {
@@ -1671,9 +1984,13 @@ bool CanCaptureProfiledSrtLeaf(uint64_t guest) {
 }
 bool GetProducerSamplerMirror(uint64_t guest, Graphics::ProducerSamplerDomain::Samplers& output) {
     uint64_t address=0;
-    return g_gpu_resources && Kernel::AddressFold::FoldSpan(guest,16,&address) &&
-        IsGpuAddressRange(address,16) && IsMappedRange(guest,16) &&
-        GetGpuResources().GetBufferCache().GetProducerSamplerMirror(address,output);
+    if (!g_gpu_resources || !Kernel::AddressFold::FoldSpan(guest,16,&address) ||
+        !IsGpuAddressRange(address,16) || !IsMappedRange(guest,16)) return false;
+    if (Graphics::GuestGpu::IsGpuThread() && !Graphics::GpuPipeline::OnBack() &&
+        Graphics::GpuPipeline::MayHavePendingWrite(address, 16u)) {
+        Graphics::GpuPipeline::DrainForFront(Graphics::GpuPipeline::DrainCause::Other, 15u);
+    }
+    return GetGpuResources().GetBufferCache().GetProducerSamplerMirror(address,output);
 }
 bool GetProducerWritableCandidate(uint64_t address, std::array<uint32_t, 4>& expected) {
     return g_gpu_resources && GetGpuResources().GetBufferCache().GetProducerWritableCandidate(address, expected) != 0;
@@ -1762,10 +2079,11 @@ bool TryReadDs038IndirectBacking(uint64_t address, void* data, uint64_t size, co
     uint64_t folded=0;
     if(!data || (size!=4 && size!=20) || !Graphics::DemonsSrtHot::Enabled() ||
        Common::PerfStats::CurrentPm4Opcode()!=0x38u || !g_gpu_resources ||
-       !Graphics::GuestGpu::IsGpuThread() || Graphics::GpuPipeline::Enabled() ||
-       Graphics::GpuPipeline::BackIfCreated()!=nullptr ||
+       !Graphics::GuestGpu::IsGpuThread() ||
        !Kernel::AddressFold::FoldSpan(address,size,&folded) || !IsGpuAddressRange(folded,size) ||
        (folded&3u) || size>4096u-(folded&4095u))return false;
+    if(!Graphics::GpuPipeline::OnBack())
+        Graphics::GpuPipeline::DrainForFront(Graphics::GpuPipeline::DrainCause::Other, 16u);
     auto& buffers=GetGpuResources().GetBufferCache();
     if(!buffers.IsRegionGpuModified(folded,size))return false;
     if(buffers.HasGpuDirtyBytes(folded,size)) {

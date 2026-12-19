@@ -70,7 +70,7 @@ public:
     }
     bool LogEligible(const SrtReadLog& log, const ResourceSnapshot& s, uint64_t base) const {
         if (!base || !Mask() || !log.complete || log.merge_adjacent || log.entries.size()<16u ||
-            (log.entries.size() & 1u) || s.native_srt || s.ds_transition_descriptor.captured ||
+            (log.entries.size() & 1u) || s.native_srt || !s.deferred_native_words.empty() || s.ds_transition_descriptor.captured ||
             !s.specialization_reads.empty() || !s.bindless_heaps.empty() || s.uniform_fill.words) return false;
         for (size_t i=0; i<log.entries.size(); i+=2) {
             const auto& m=log.entries[i]; const auto& r=log.entries[i+1];

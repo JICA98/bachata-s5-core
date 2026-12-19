@@ -73,7 +73,7 @@ public:
         return mask && ud.size() < 64u && (mask >> ud.size()) == 0;
     }
     [[nodiscard]] bool Validate(const ResourceSnapshot& s, std::span<const uint32_t> ud) const {
-        if (!EnabledFor(ud) || s.native_srt || s.ds_transition_descriptor.captured ||
+        if (!EnabledFor(ud) || s.native_srt || !s.deferred_native_words.empty() || s.ds_transition_descriptor.captured ||
             !s.specialization_reads.empty() || !s.bindless_heaps.empty() || s.uniform_fill.words) return false;
         for (const auto& p : patches) {
             if (p.buffer >= s.buffers.size()) return false;

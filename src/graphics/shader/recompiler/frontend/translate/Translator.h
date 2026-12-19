@@ -296,6 +296,16 @@ private:
 	static constexpr uint32_t kRegRetraceChunk = 249;
 	static constexpr uint32_t kRegLightIterations = 247; // diagnostic trip counter of the guest light loop
 	void    HalfRateLoopExit();
+	void    DsSunShadowRemap();
+	void    DsSunShadowReconstruct();
+	IR::U32 DsLightingSampleIndex();
+	void    DsLightingPass2Group();
+	void    DsLightingEntry();
+	void    DsLightingWgHook();
+	void    DsLightingTileLoad();
+	void    DsLightingCoordX();
+	void    DsLightingCoordY();
+	void    DsLightingReconstruct();
 
 	IR::Program&    program;
 	IR::IREmitter   ir;
@@ -308,6 +318,7 @@ private:
 	// Pixel-stage metadata for I/J pair identification; null outside pixel shaders.
 	const ShaderPixelInputInfo* pixel_input;
 	const HalfRatePlan*         half_rate = nullptr;
+	IR::U1                      m_ds_saved_exec {};
 
 };
 

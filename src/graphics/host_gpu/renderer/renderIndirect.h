@@ -27,8 +27,12 @@ namespace DemonsNativeBufferClear { struct Limits; }
 // Guest memory an indirect draw's fix-up pass reads, resolved while the draw's resources are
 // acquired.
 struct IndirectDrawSources {
-	vk::DeviceAddress args  = 0;
-	vk::DeviceAddress count = 0;
+	vk::DeviceAddress args         = 0;
+	vk::DeviceAddress count        = 0;
+	vk::Buffer        args_buffer  = nullptr;
+	uint64_t          args_offset  = 0;
+	vk::Buffer        count_buffer = nullptr;
+	uint64_t          count_offset = 0;
 };
 
 class IndirectDrawFixup {
@@ -39,10 +43,12 @@ public:
 	                         uint32_t groups);
 	// Host records for the draw: VkDraw(Indexed)IndirectCommand, tightly packed.
 	struct Records {
-		vk::Buffer buffer = nullptr;
-		uint64_t   offset = 0;
-		uint32_t   stride = 0;
-		uint32_t   count  = 0;
+		vk::Buffer buffer       = nullptr;
+		uint64_t   offset       = 0;
+		uint32_t   stride       = 0;
+		uint32_t   count        = 0;
+		vk::Buffer count_buffer = nullptr;
+		uint64_t   count_offset = 0;
 	};
 	using Sources = IndirectDrawSources;
 	// Emulated mesh draw: the input assembly of the mesh stage and the workgroup slots reserved
@@ -91,6 +97,10 @@ public:
 	[[nodiscard]] DispatchRecord RecordDispatchClamp(CommandBuffer& buffer, vk::DeviceAddress args,
 	                                                 const std::array<uint32_t, 3>& limits,
 	                                                 uint64_t site, uint64_t shader_hash = 0);
+	// Demon's Souls 4-tile-packed adaptive HalfRateTiles: copies {0, 1, 1, orig_x} into retrace[0..3]
+	// and {(orig_x + 3) >> 2, orig_y, orig_z, 0} into retrace[pack_word..+3].
+	void RecordDsHalfRatePack(CommandBuffer& buffer, vk::DeviceAddress args, Buffer& retrace,
+	                          uint32_t pack_word);
 	// Records the draw itself inside the open render pass.
 	void Draw(vk::CommandBuffer pass, const Records& records, bool indexed) const;
 

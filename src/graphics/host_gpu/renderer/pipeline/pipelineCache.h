@@ -78,27 +78,56 @@ struct PipelineRenderingState {
 	vk::Format                                           stencil_format = vk::Format::eUndefined;
 	uint32_t                                             color_count    = 0;
 
-	bool operator==(const PipelineRenderingState&) const = default;
+	bool operator==(const PipelineRenderingState& other) const noexcept {
+		if (color_count != other.color_count || depth_format != other.depth_format ||
+		    stencil_format != other.stencil_format) {
+			return false;
+		}
+		for (uint32_t i = 0; i < color_count; ++i) {
+			if (color_formats[i] != other.color_formats[i]) return false;
+		}
+		return true;
+	}
 };
 
 struct PipelineVertexInputState {
 	struct Binding {
-		uint32_t stride                           = 0;
-		bool     instance                         = false;
+		uint32_t stride;
+		bool     instance;
 		bool     operator==(const Binding&) const = default;
 	};
 	struct Attribute {
-		uint32_t offset                             = 0;
-		uint8_t  binding                            = 0;
+		uint32_t offset;
+		uint8_t  binding;
 		bool     operator==(const Attribute&) const = default;
 	};
 
-	std::array<Binding, ShaderVertexInputInfo::RES_MAX>   bindings {};
-	std::array<Attribute, ShaderVertexInputInfo::RES_MAX> attributes {};
+	std::array<Binding, ShaderVertexInputInfo::RES_MAX>   bindings;
+	std::array<Attribute, ShaderVertexInputInfo::RES_MAX> attributes;
 	uint8_t                                               binding_count   = 0;
 	uint8_t                                               attribute_count = 0;
 
-	bool operator==(const PipelineVertexInputState&) const = default;
+	PipelineVertexInputState() noexcept : binding_count(0), attribute_count(0) {}
+
+	void CopyActiveFrom(const PipelineVertexInputState& other) noexcept {
+		binding_count   = other.binding_count;
+		attribute_count = other.attribute_count;
+		for (uint8_t i = 0; i < binding_count; ++i) bindings[i] = other.bindings[i];
+		for (uint8_t i = 0; i < attribute_count; ++i) attributes[i] = other.attributes[i];
+	}
+
+	bool operator==(const PipelineVertexInputState& other) const noexcept {
+		if (binding_count != other.binding_count || attribute_count != other.attribute_count) {
+			return false;
+		}
+		for (uint8_t i = 0; i < binding_count; ++i) {
+			if (!(bindings[i] == other.bindings[i])) return false;
+		}
+		for (uint8_t i = 0; i < attribute_count; ++i) {
+			if (!(attributes[i] == other.attributes[i])) return false;
+		}
+		return true;
+	}
 };
 
 struct ShaderProgram {
@@ -193,10 +222,19 @@ private:
 		PipelineVertexInputState vertex_input;
 		PipelineStaticParameters static_params;
 
-		bool operator==(const GraphicsPipelineKey& other) const {
-			return rendering == other.rendering && vertex_shader_ids == other.vertex_shader_ids &&
-			       ps_shader_id == other.ps_shader_id && vertex_input == other.vertex_input &&
-			       static_params == other.static_params;
+		void CopyActiveFrom(const GraphicsPipelineKey& other) noexcept {
+			rendering         = other.rendering;
+			vertex_shader_ids = other.vertex_shader_ids;
+			ps_shader_id      = other.ps_shader_id;
+			static_params     = other.static_params;
+			vertex_input.CopyActiveFrom(other.vertex_input);
+		}
+
+		bool operator==(const GraphicsPipelineKey& other) const noexcept {
+			return ps_shader_id == other.ps_shader_id &&
+			       vertex_shader_ids == other.vertex_shader_ids &&
+			       rendering == other.rendering && static_params == other.static_params &&
+			       vertex_input == other.vertex_input;
 		}
 	};
 
@@ -237,6 +275,9 @@ private:
 	std::atomic_bool                     m_flush_active {false};
 	std::unordered_map<GraphicsPipelineKey, std::unique_ptr<Pipeline>, GraphicsPipelineKeyHash>
 	                                                        m_graphics_pipelines;
+	GraphicsPipelineKey                                     m_last_gfx_key;
+	Pipeline*                                               m_last_gfx_pipeline = nullptr;
+	bool                                                    m_last_gfx_valid    = false;
 	std::unordered_map<uint64_t, std::unique_ptr<Pipeline>> m_compute_pipelines;
 	// Pipelines being created on workers, by the key they will be installed under.
 	std::unordered_map<GraphicsPipelineKey, std::shared_ptr<PipelineJob>, GraphicsPipelineKeyHash>

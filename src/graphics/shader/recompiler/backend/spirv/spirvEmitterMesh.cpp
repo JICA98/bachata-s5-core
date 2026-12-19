@@ -701,7 +701,7 @@ void EmitMeshEntryPoint(EmitterState& state) {
 	} else {
 		// All waves execute each segment before any wave enters the next one.
 		for(size_t segment=0;segment<state.mesh_segment_funcs.size();++segment) {
-			if(segment)EmitBarrier(state);
+			if(segment)EmitMeshBarrier(state);
 			for(uint32_t pass=0;pass<state.mesh_passes;++pass) {
 				SelectMeshPass(state,pass);
 				state.builder.AddFunction(spv::OpFunctionCall,TypeVoid(state),state.builder.AllocateId(),
@@ -710,7 +710,7 @@ void EmitMeshEntryPoint(EmitterState& state) {
 		}
 	}
 	// All guest waves finish before the uniform Vulkan allocation and output stores.
-	EmitBarrier(state);
+	EmitMeshBarrier(state);
 	const auto vertices   = MeshLoad(state, state.mesh_allocation, spv::StorageClassWorkgroup,
 	                                 TypeU32(state), ConstantU32(state, 0));
 	const auto primitives = MeshLoad(state, state.mesh_allocation, spv::StorageClassWorkgroup,

@@ -50,8 +50,9 @@ struct Plan {
             ++source_parts;
             parts.push_back({e.address,e.bytes,e.value_offset});
         }
-        // Small/singleton logs already have cheap paths; don't double-probe them.
-        valid=source_parts>=8&&groups.size()<=source_parts/2;
+        // Small/singleton logs already have cheap paths; batch any multi-read plan so
+        // CompareCleanShaderResourceBatch handles them lock-free without ClampRangeSize.
+        valid=source_parts>=2&&!groups.empty();
     }
 };
 // Most exact SRT parts are DWORDs. Avoid a dynamically sized libc memcmp
@@ -62,6 +63,8 @@ inline bool EqualPart(const uint8_t* a,const uint8_t* b,uint32_t bytes){
         case 8: { uint64_t x,y; std::memcpy(&x,a,8); std::memcpy(&y,b,8); return x==y; }
         case 16: { uint64_t x[2],y[2]; std::memcpy(x,a,16); std::memcpy(y,b,16);
                    return ((x[0]^y[0])|(x[1]^y[1]))==0; }
+        case 32: { uint64_t x[4],y[4]; std::memcpy(x,a,32); std::memcpy(y,b,32);
+                   return ((x[0]^y[0])|(x[1]^y[1])|(x[2]^y[2])|(x[3]^y[3]))==0; }
         default: return std::memcmp(a,b,bytes)==0;
     }
 }

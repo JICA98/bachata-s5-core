@@ -8,6 +8,7 @@
 #include "graphics/shader/shaderBindings.h"
 #include "loader/guestAbi.h"
 
+#include <algorithm>
 #include <array>
 #include <span>
 #include <string>
@@ -192,6 +193,66 @@ struct ShaderVertexInputInfo {
 	ShaderIndirectDrawInfo  indirect;
 	int32_t                start_instance_sgpr = -1; // CPU-fallback indirect
 	ShaderPackedVaryingRequest packed_varyings;
+
+	// Copies only active elements (0..resources_num-1, 0..buffers_num-1, 0..packed_varyings.count-1)
+	// plus scalar fields (~200 B instead of ~3 KB per stage).
+	void CopyActiveFrom(const ShaderVertexInputInfo& src) noexcept {
+		const int rn = src.resources_num > 0 ? (src.resources_num <= RES_MAX ? src.resources_num : RES_MAX) : 0;
+		const int bn = src.buffers_num > 0 ? (src.buffers_num <= RES_MAX ? src.buffers_num : RES_MAX) : 0;
+		if (rn > 0) {
+			std::copy_n(src.resources, rn, resources);
+			std::copy_n(src.resources_dst, rn, resources_dst);
+		}
+		if (bn > 0) {
+			std::copy_n(src.buffers, bn, buffers);
+		}
+		stage               = src.stage;
+		logical_stage       = src.logical_stage;
+		resources_num       = src.resources_num;
+		fetch_attrib_reg    = src.fetch_attrib_reg;
+		fetch_buffer_reg    = src.fetch_buffer_reg;
+		buffers_num         = src.buffers_num;
+		wave_size           = src.wave_size;
+		scratch_size_dwords = src.scratch_size_dwords;
+		lds_size_dwords     = src.lds_size_dwords;
+		pa_cl_vs_out_cntl   = src.pa_cl_vs_out_cntl;
+		clip_space          = src.clip_space;
+		mesh                = src.mesh;
+		tess                = src.tess;
+		fetch_external      = src.fetch_external;
+		fetch_embedded      = src.fetch_embedded;
+		indirect            = src.indirect;
+		start_instance_sgpr = src.start_instance_sgpr;
+		const uint32_t pn = src.packed_varyings.count <= ShaderPackedVaryingRequest::MaxEntries
+		                        ? src.packed_varyings.count
+		                        : ShaderPackedVaryingRequest::MaxEntries;
+		packed_varyings.count = src.packed_varyings.count;
+		if (pn > 0) {
+			std::copy_n(src.packed_varyings.entries, pn, packed_varyings.entries);
+		}
+	}
+
+	// Resets only scalar/header fields without zeroing ~2.7 KB of unused array slots.
+	void ResetActive() noexcept {
+		stage                 = {};
+		logical_stage         = ShaderType::Vertex;
+		resources_num         = 0;
+		fetch_attrib_reg      = 0;
+		fetch_buffer_reg      = 0;
+		buffers_num           = 0;
+		wave_size             = 64;
+		scratch_size_dwords   = 0;
+		lds_size_dwords       = 0;
+		pa_cl_vs_out_cntl     = 0;
+		clip_space            = {};
+		mesh                  = {};
+		tess                  = {};
+		fetch_external        = false;
+		fetch_embedded        = false;
+		indirect              = {};
+		start_instance_sgpr   = -1;
+		packed_varyings.count = 0;
+	}
 };
 
 struct ShaderComputeInputInfo: ShaderWorkgroupInputInfo {
@@ -285,6 +346,50 @@ struct ShaderPixelInputInfo {
 	ShaderStageRuntime                             stage;
 
 	bool HasPositionInput() const { return ps_pos_x || ps_pos_y || ps_pos_z || ps_pos_w; }
+
+	void CopyActiveFrom(const ShaderPixelInputInfo& src) noexcept {
+		const uint32_t n = src.input_num <= 32u ? src.input_num : 32u;
+		if (n > 0u) {
+			std::copy_n(src.interpolator_settings, n, interpolator_settings);
+		}
+		input_num                    = src.input_num;
+		wave_size                    = src.wave_size;
+		ps_system_input_base         = src.ps_system_input_base;
+		custom_interpolation_mask    = src.custom_interpolation_mask;
+		ps_perspective_center_vgpr   = src.ps_perspective_center_vgpr;
+		ps_perspective_sample_vgpr   = src.ps_perspective_sample_vgpr;
+		ps_perspective_centroid_vgpr = src.ps_perspective_centroid_vgpr;
+		std::copy_n(src.target_output_mode, 8, target_output_mode);
+		target_shader_mask           = src.target_shader_mask;
+		target_export_mapping        = src.target_export_mapping;
+		target_packed_unorm_mask     = src.target_packed_unorm_mask;
+		target_packed_2101010_mask   = src.target_packed_2101010_mask;
+		target_round_mode            = src.target_round_mode;
+		target_uint_mask             = src.target_uint_mask;
+		target_sint_mask             = src.target_sint_mask;
+		scratch_size_dwords          = src.scratch_size_dwords;
+		lds_size_dwords              = src.lds_size_dwords;
+		ps_pos_x                     = src.ps_pos_x;
+		ps_pos_y                     = src.ps_pos_y;
+		ps_pos_z                     = src.ps_pos_z;
+		ps_pos_w                     = src.ps_pos_w;
+		ps_front_face                = src.ps_front_face;
+		ps_front_face_all_bits       = src.ps_front_face_all_bits;
+		ps_ancillary                 = src.ps_ancillary;
+		ps_no_perspective            = src.ps_no_perspective;
+		parameter_mode               = src.parameter_mode;
+		ps_pixel_kill_enable         = src.ps_pixel_kill_enable;
+		ps_depth_export_enable       = src.ps_depth_export_enable;
+		ps_sample_mask_export_enable = src.ps_sample_mask_export_enable;
+		ps_sample_shading            = src.ps_sample_shading;
+		dual_source_blending         = src.dual_source_blending;
+		object_primitive_id          = src.object_primitive_id;
+		alpha_blend_source           = src.alpha_blend_source;
+		ps_early_z                   = src.ps_early_z;
+		ps_execute_on_noop           = src.ps_execute_on_noop;
+		packed_varyings_allowed      = src.packed_varyings_allowed;
+		stage                        = src.stage;
+	}
 };
 
 union ShaderStageInputInfo {

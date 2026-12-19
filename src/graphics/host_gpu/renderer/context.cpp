@@ -10,8 +10,10 @@
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
+#include "graphics/host_gpu/renderer/gpuPipeline.h"
 #include "graphics/host_gpu/renderer/gpuTimer.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
+#include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/astroAttachmentReopen.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -50,14 +52,14 @@ uint32_t CommandBuffer::RenderPassMode(const GraphicContext& graphics) {
 
 void CommandBuffer::MarkGpu(const char* kind, uint64_t hash) const {
 	if (m_timer.Enabled()) {
-		m_timer.Mark(Handle(), kind, hash);
+		m_timer.Mark(BindHandle(), kind, hash);
 	}
 }
 
 void CommandBuffer::MarkGpu(const char* kind, uint64_t hash, const GpuPassInfo& info) const {
 	// Inside a deferred pass the primary buffer runs before the pass's draws; no marks there.
 	if (m_timer.Enabled() && m_pass_buffer == nullptr) {
-		m_timer.Mark(Handle(), kind, hash, info);
+		m_timer.Mark(BindHandle(), kind, hash, info);
 	}
 }
 
@@ -67,7 +69,124 @@ bool CommandBuffer::IsInvalid() const {
 
 vk::CommandBuffer CommandBuffer::Handle() const {
 	EXIT_IF(IsInvalid());
+	if (m_cs_barrier_pending) {
+		FlushPendingComputeBarrier();
+	}
+	m_cs_pre_barrier_done = false;
+	m_cs_indirect_drained = false;
+	++m_primary_cmd_seq;
 	return m_buffer;
+}
+
+vk::CommandBuffer CommandBuffer::BindHandle() const {
+	EXIT_IF(IsInvalid());
+	return m_buffer;
+}
+
+vk::CommandBuffer CommandBuffer::ComputeHandle() const {
+	EXIT_IF(IsInvalid());
+	m_has_compute_cmds = true;
+	return m_buffer;
+}
+
+void CommandBuffer::ClearPendingComputeBarrier() const noexcept {
+	m_cs_barrier_pending           = false;
+	m_cs_hazards.write_range_count = 0;
+	m_cs_hazards.read_range_count  = 0;
+	m_cs_hazards.write_image_count = 0;
+	m_cs_hazards.read_image_count  = 0;
+	m_cs_hazards.unbounded_write   = false;
+	m_cs_hazards.unbounded_read    = false;
+}
+
+void CommandBuffer::FlushPendingComputeBarrier() const {
+	if (!m_cs_barrier_pending) {
+		return;
+	}
+	ClearPendingComputeBarrier();
+	ShaderAccessBarrier(m_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	if (m_cs_pre_barrier_done) {
+		m_compute_access_seq = m_primary_cmd_seq;
+	}
+	GpuPipeline::g_cs_barriers_emitted.fetch_add(1u, std::memory_order_relaxed);
+}
+
+bool CommandBuffer::HasComputeHazard(const ComputeHazardAccess& access) const noexcept {
+	if (!m_cs_barrier_pending) return false;
+	const auto& h = m_cs_hazards;
+	// RAW / WAW against pending compute writes.
+	if (h.unbounded_write) return true;
+	const bool h_has_writes = h.write_range_count != 0u || h.write_image_count != 0u;
+	if ((access.unbounded_read || access.unbounded_write) && h_has_writes) return true;
+	for (uint32_t i = 0; i < access.read_range_count; ++i) {
+		const auto [rb, re] = access.read_ranges[i];
+		for (uint32_t j = 0; j < h.write_range_count; ++j) {
+			if (rb < h.write_ranges[j].second && h.write_ranges[j].first < re) return true;
+		}
+	}
+	for (uint32_t i = 0; i < access.write_range_count; ++i) {
+		const auto [wb, we] = access.write_ranges[i];
+		for (uint32_t j = 0; j < h.write_range_count; ++j) {
+			if (wb < h.write_ranges[j].second && h.write_ranges[j].first < we) return true;
+		}
+	}
+	for (uint32_t i = 0; i < access.read_image_count; ++i) {
+		for (uint32_t j = 0; j < h.write_image_count; ++j) {
+			if (access.read_images[i] == h.write_images[j]) return true;
+		}
+	}
+	for (uint32_t i = 0; i < access.write_image_count; ++i) {
+		for (uint32_t j = 0; j < h.write_image_count; ++j) {
+			if (access.write_images[i] == h.write_images[j]) return true;
+		}
+	}
+	// WAR: new writes against pending compute reads.
+	const bool a_has_writes = access.unbounded_write || access.write_range_count != 0u ||
+	                          access.write_image_count != 0u;
+	if (a_has_writes) {
+		if (h.unbounded_read) return true;
+		if (access.unbounded_write && (h.read_range_count != 0u || h.read_image_count != 0u)) {
+			return true;
+		}
+		for (uint32_t i = 0; i < access.write_range_count; ++i) {
+			const auto [wb, we] = access.write_ranges[i];
+			for (uint32_t j = 0; j < h.read_range_count; ++j) {
+				if (wb < h.read_ranges[j].second && h.read_ranges[j].first < we) return true;
+			}
+		}
+		for (uint32_t i = 0; i < access.write_image_count; ++i) {
+			for (uint32_t j = 0; j < h.read_image_count; ++j) {
+				if (access.write_images[i] == h.read_images[j]) return true;
+			}
+		}
+	}
+	return false;
+}
+
+bool CommandBuffer::DeferComputeAccessBarrier(const ComputeHazardAccess& access) const noexcept {
+	auto& h = m_cs_hazards;
+	if (h.write_range_count + access.write_range_count > ComputeHazardSet::kMaxWrites ||
+	    h.read_range_count + access.read_range_count > ComputeHazardSet::kMaxReads ||
+	    h.write_image_count + access.write_image_count > ComputeHazardSet::kMaxWImgs ||
+	    h.read_image_count + access.read_image_count > ComputeHazardSet::kMaxRImgs) {
+		return false;
+	}
+	for (uint32_t i = 0; i < access.write_range_count; ++i) {
+		h.write_ranges[h.write_range_count++] = access.write_ranges[i];
+	}
+	for (uint32_t i = 0; i < access.read_range_count; ++i) {
+		h.read_ranges[h.read_range_count++] = access.read_ranges[i];
+	}
+	for (uint32_t i = 0; i < access.write_image_count; ++i) {
+		h.write_images[h.write_image_count++] = access.write_images[i];
+	}
+	for (uint32_t i = 0; i < access.read_image_count; ++i) {
+		h.read_images[h.read_image_count++] = access.read_images[i];
+	}
+	h.unbounded_write |= access.unbounded_write;
+	h.unbounded_read |= access.unbounded_read;
+	m_cs_barrier_pending = true;
+	return true;
 }
 
 vk::CommandBuffer CommandBuffer::PassHandle() const {
@@ -107,6 +226,20 @@ void CommandBuffer::Begin() {
 	}
 	m_record_shadow.Reset();
 	m_pass_pipeline = nullptr;
+	m_indirect_args_dirty = true;
+	m_primary_cmd_seq              = 0;
+	m_compute_access_seq           = 0;
+	m_indirect_fixup_seq           = 0;
+	m_cs_barrier_pending           = false;
+	m_cs_pre_barrier_done          = false;
+	m_cs_indirect_drained          = false;
+	m_has_compute_cmds             = false;
+	m_cs_hazards.write_range_count = 0;
+	m_cs_hazards.read_range_count  = 0;
+	m_cs_hazards.write_image_count = 0;
+	m_cs_hazards.read_image_count  = 0;
+	m_cs_hazards.unbounded_write   = false;
+	m_cs_hazards.unbounded_read    = false;
 	EXIT_IF(m_rendering || IsInvalid());
 	auto buffer = Handle();
 
@@ -353,6 +486,9 @@ void CommandBuffer::OrderPassBeforeLaterWork() const {
 }
 
 void CommandBuffer::EndRendering(PassEnd reason) const {
+	if (reason != PassEnd::State && reason != PassEnd::Attach) {
+		m_indirect_args_dirty = true;
+	}
 	if (m_rendering || (reason != PassEnd::State && reason != PassEnd::Attach)) {
 		m_primary_epoch++;
 		m_epoch_reason = reason;

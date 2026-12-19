@@ -225,7 +225,11 @@ bool Enabled() {
 }
 
 bool DsLightingCapture() {
-	return Root().filename() == "ds-lighting-dumps";
+	const auto& root = Root();
+	if (root.empty()) [[likely]] {
+		return false;
+	}
+	return Config::IsDsLightingDump();
 }
 
 bool DsDecisionCapture() {

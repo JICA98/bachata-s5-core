@@ -4,7 +4,12 @@
 // KYTY_GPU_PIPELINE: while a record-thread job runs, CommandBuffer's register accessors return its
 // item's snapshot (gpuPipelineItems.h) instead of the live blocks the front keeps writing. The
 // override is per thread, so the front's accessors keep returning the live blocks.
+#include <atomic>
+#include <cstdint>
+
 namespace Libs::Graphics {
+
+inline std::atomic<uint32_t> g_register_override_active {0};
 
 namespace HW {
 class Context;
@@ -29,9 +34,13 @@ template <typename Override>
 class BasicOverrideScope {
 public:
 	BasicOverrideScope(Override& slot, const Override& value): m_slot(slot), m_previous(slot) {
+		g_register_override_active.fetch_add(1u, std::memory_order_relaxed);
 		m_slot = value;
 	}
-	~BasicOverrideScope() { m_slot = m_previous; }
+	~BasicOverrideScope() {
+		m_slot = m_previous;
+		g_register_override_active.fetch_sub(1u, std::memory_order_relaxed);
+	}
 	BasicOverrideScope(const BasicOverrideScope&)            = delete;
 	BasicOverrideScope& operator=(const BasicOverrideScope&) = delete;
 
@@ -42,6 +51,8 @@ private:
 
 using RegisterOverride = BasicRegisterOverride<HW::Context, HW::UserConfig, HW::Shader>;
 inline thread_local RegisterOverride t_register_override {};
+// Single Back record-thread override slot (avoids dynamic TLSDESC lookup on Front & Back).
+inline RegisterOverride g_back_register_override {};
 
 } // namespace Libs::Graphics
 

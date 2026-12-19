@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_REGIONMANAGER_H_
 
 #include "common/assert.h"
+#include "common/fastTls.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 
@@ -32,45 +33,61 @@
 
 namespace Libs::Graphics {
 
-// Spins briefly, then sleeps in the kernel (futex) until the holder releases it: the texture
-// cache's lock can be held across long GPU-thread work while many guest threads take
-// write-tracking faults, and pure spinning burned several cores there.
+// 3-state futex spinlock (0 = unlocked, 1 = locked uncontended, 2 = locked with waiters):
+// uncontended lock/unlock avoids seq_cst barriers and waiter counters, while sustained contention
+// sleeps in the kernel (futex via atomic::wait) rather than burning guest cores.
 class TrackingSpinLock final {
 public:
 	void lock() noexcept {
 		const auto thread = CurrentThread();
-		for (uint32_t spins = 0; m_lock.test_and_set(std::memory_order_acquire); spins++) {
-			EXIT_NOT_IMPLEMENTED(m_owner.load(std::memory_order_relaxed) == thread);
-			if (spins < SpinsBeforeSleep) {
-				// Wait on reads, so the holder's cache line is not written until the lock is free.
-				do {
-#if defined(__x86_64__) || defined(_M_X64)
-					_mm_pause();
-#elif defined(_M_ARM64)
-					__yield();
-#elif defined(__aarch64__)
-					asm volatile("yield");
-#endif
-				} while (m_lock.test(std::memory_order_relaxed) && ++spins < SpinsBeforeSleep);
-				continue;
-			}
-			// seq_cst pairs with unlock(): either it sees this waiter or the wait sees the clear.
-			m_waiters.fetch_add(1, std::memory_order_seq_cst);
-			m_lock.wait(true, std::memory_order_seq_cst);
-			m_waiters.fetch_sub(1, std::memory_order_relaxed);
+		uint32_t expected = 0;
+		if (m_state.compare_exchange_strong(expected, 1u, std::memory_order_acquire,
+		                                    std::memory_order_relaxed)) [[likely]] {
+			m_owner.store(thread, std::memory_order_relaxed);
+			return;
 		}
-		m_owner.store(thread, std::memory_order_relaxed);
+		LockSlow(thread, expected);
 	}
 	void unlock() noexcept {
 		EXIT_NOT_IMPLEMENTED(m_owner.load(std::memory_order_relaxed) != CurrentThread());
 		m_owner.store(0, std::memory_order_relaxed);
-		m_lock.clear(std::memory_order_seq_cst);
-		if (m_waiters.load(std::memory_order_seq_cst) != 0) {
-			m_lock.notify_one();
+		if (m_state.exchange(0u, std::memory_order_release) == 2u) [[unlikely]] {
+			m_state.notify_one();
 		}
 	}
 
 private:
+	[[gnu::noinline]] void LockSlow(uint32_t thread, uint32_t state) noexcept {
+		EXIT_NOT_IMPLEMENTED(m_owner.load(std::memory_order_relaxed) == thread);
+		// Spin briefly only while no waiter has parked (state == 1), never downgrading 2 -> 1.
+		for (uint32_t spins = 0; state == 1u && spins < SpinsBeforeSleep; ++spins) {
+#if defined(__x86_64__) || defined(_M_X64)
+			_mm_pause();
+#elif defined(_M_ARM64)
+			__yield();
+#elif defined(__aarch64__)
+			asm volatile("yield");
+#endif
+			state = m_state.load(std::memory_order_relaxed);
+			if (state == 0u) {
+				if (m_state.compare_exchange_weak(state, 1u, std::memory_order_acquire,
+				                                  std::memory_order_relaxed)) {
+					m_owner.store(thread, std::memory_order_relaxed);
+					return;
+				}
+			}
+		}
+		if (state != 2u) {
+			state = m_state.exchange(2u, std::memory_order_acquire);
+		}
+		while (state != 0u) {
+			EXIT_NOT_IMPLEMENTED(m_owner.load(std::memory_order_relaxed) == thread);
+			m_state.wait(2u, std::memory_order_relaxed);
+			state = m_state.exchange(2u, std::memory_order_acquire);
+		}
+		m_owner.store(thread, std::memory_order_relaxed);
+	}
+
 	static uint32_t CurrentThread() noexcept {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		return GetCurrentThreadId();
@@ -80,6 +97,9 @@ private:
 		    static_cast<uint32_t>(pthread_mach_thread_np(pthread_self()));
 		return tid;
 #elif defined(__linux__)
+		if (const auto fast = Common::FastTls::TryFastTid(); fast != 0u) [[likely]] {
+			return fast;
+		}
 		static thread_local const uint32_t tid = static_cast<uint32_t>(::syscall(SYS_gettid));
 		return tid;
 #else
@@ -89,9 +109,8 @@ private:
 
 	static constexpr uint32_t SpinsBeforeSleep = 128;
 
-	std::atomic_flag     m_lock = ATOMIC_FLAG_INIT;
+	std::atomic_uint32_t m_state {0};
 	std::atomic_uint32_t m_owner {0};
-	std::atomic_uint32_t m_waiters {0};
 };
 
 static_assert(std::atomic_uint32_t::is_always_lock_free);

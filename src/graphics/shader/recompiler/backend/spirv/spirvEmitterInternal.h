@@ -199,6 +199,9 @@ struct EmitterState {
 	std::unordered_map<const IR::Block*, IR::LoopGuardPoint> loop_guard_by_guard;
 	std::unordered_set<const IR::Block*>                     loop_guard_headers;
 	std::unordered_map<const IR::Block*, const IR::Block*>   loop_guard_log_blocks; // -> header
+	// Barriers statically proven to synchronize only workgroup/LDS memory (no prior reachable
+	// global write and no unconsumed writable global read crossing the barrier before a write).
+	std::unordered_set<const IR::Inst*>                      pure_workgroup_barriers;
 	uint32_t                   subgroup_local_invocation_id_variable = 0;
 	uint32_t                   subgroup_size_variable                = 0;
 	uint32_t                   per_vertex_variable                   = 0;

@@ -1,5 +1,6 @@
 #pragma once
 #include "common/emulatorConfig.h"
+#include "common/fastTls.h"
 #include "graphics/host_gpu/renderer/demonsP8CapturePolicy.h"
 #include "graphics/host_gpu/renderer/demonsCausalMatrix.h"
 #include <atomic>
@@ -51,8 +52,7 @@ inline nlohmann::json Boundary(){
 inline constexpr const char* Layer="VK_LAYER_LUNARG_gfxreconstruct";
 inline bool Requested() {
 #ifdef __ANDROID__
-    return DemonsCausalMatrix::Mode()==DemonsCausalMatrix::Trace &&
-        Config::GetShaderDumpFolder().filename()=="ds-lighting-dumps";
+    return DemonsCausalMatrix::Mode()==DemonsCausalMatrix::Trace && Config::IsDsLightingDump();
 #else
     return false;
 #endif
@@ -62,15 +62,31 @@ inline std::filesystem::path Folder(){return Config::GetShaderDumpFolder()/"p8-r
 // separately from renderer use markers. QueueRecord carries this identity to
 // the recorder thread. A budget failure is explicit; an incomplete census
 // must never authorize prefix equality.
-inline thread_local uint64_t current_packet=0;
+struct CurrentPacketTag {};
+inline uint64_t& CurrentPacketSlot() noexcept {
+    return Common::FastTls::Slot<uint64_t, CurrentPacketTag>::Get();
+}
+inline uint64_t CurrentPacketFast() noexcept {
+    return available.load(std::memory_order_relaxed) ? CurrentPacketSlot() : 0u;
+}
 inline std::mutex packet_mutex;
 inline uint64_t packet_serial=0,packet_bytes=0;
 inline bool packet_overflow=false;
 inline constexpr uint64_t PacketBudget=16ull*1024*1024;
 struct PacketScope {
-    uint64_t old;
-    explicit PacketScope(uint64_t id):old(current_packet){current_packet=id;}
-    ~PacketScope(){current_packet=old;}
+    uint64_t old = 0;
+    bool active  = false;
+    explicit PacketScope(uint64_t id) noexcept {
+        if (id != 0 || available.load(std::memory_order_relaxed)) {
+            active = true;
+            auto& slot = CurrentPacketSlot();
+            old = slot;
+            slot = id;
+        }
+    }
+    ~PacketScope() noexcept {
+        if (active) CurrentPacketSlot() = old;
+    }
     PacketScope(const PacketScope&)=delete;
     PacketScope& operator=(const PacketScope&)=delete;
 };

@@ -1,10 +1,20 @@
 #include "graphics/shader/recompiler/ir/Value.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
+
+[[noreturn]] [[gnu::noinline]] [[gnu::cold]] void ReportOperandIndexOutOfRange(ValueOpcode opcode,
+                                                                               size_t      index,
+                                                                               size_t      argc) {
+	EXIT("IR operand index out of range: opcode=%u index=%zu argc=%zu shader=%016llx phase=%s\n",
+	     static_cast<unsigned>(opcode), index, argc,
+	     static_cast<unsigned long long>(operand_context_shader), operand_context_phase);
+	std::abort();
+}
 
 Value::Value(ScalarReg value): type(Type::ScalarReg), scalar_reg(value) {}
 Value::Value(VectorReg value): type(Type::VectorReg), vector_reg(value) {}

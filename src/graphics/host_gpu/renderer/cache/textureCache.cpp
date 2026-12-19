@@ -66,7 +66,10 @@ namespace {
 
 constexpr uint64_t NumFramesBeforeRemoval = 32;
 // Match U59's per-binding null comparison value. Never share across threads.
-thread_local uint32_t t_null_compare_funcs = 0;
+struct NullCompareFuncsTag {};
+inline uint32_t& NullCompareFuncsSlot() noexcept {
+	return Common::FastTls::Slot<uint32_t, NullCompareFuncsTag>::Get();
+}
 
 void NoteDsRadianceCache(uint64_t tick, const Image& image, const char* action,
                          uint64_t source = 0, uint64_t detail = 0) {
@@ -830,13 +833,27 @@ TextureCache::ImageIds TextureCache::FindImagesInRegion(uint64_t address, uint64
 		return {};
 	}
 
+	ImageIds result;
+	if (__builtin_expect(pages.last_exclusive - pages.first == 1u, 1)) {
+		// Single 1 MiB page: each image is listed at most once, so skip query_epoch bookkeeping.
+		const auto* owners = m_image_page_table.Find(pages.first);
+		if (owners != nullptr) {
+			owners->ForEach([&](ImageId id) {
+				auto* image = m_slot_images.try_get(id);
+				if (image != nullptr && image->Overlaps(address, size, page_overlap)) {
+					result.push_back(id);
+				}
+			});
+		}
+		return result;
+	}
+
 	uint32_t query_epoch = ++m_image_query_epoch;
 	if (query_epoch == 0) {
 		m_slot_images.ForEach([](ImageId, const Image& image) { image.query_epoch = 0; });
 		query_epoch = ++m_image_query_epoch;
 	}
 
-	ImageIds result;
 	ForEachPage(address, size, [&](uint64_t page) {
 		const auto* owners = m_image_page_table.Find(page);
 		if (owners == nullptr) {
@@ -886,13 +903,13 @@ ImageId TextureCache::GetNullImage(const ImageDesc& desc) {
 	static_assert(!clear_one_for_compare(true, 1u << 4u, true));
 	static_assert(clear_one_for_compare(true, 1u << 6u, true));
 	static_assert(!clear_one_for_compare(false, 1u << 4u, true));
-	const bool unshadow_greater = [] {
+	static const bool unshadow_greater = [] {
 		const char* value = std::getenv("KYTY_DS_NULL_SHADOW_LIT");
 		return value != nullptr && value[0] == '1' && value[1] == '\0';
 	}();
 	const bool compare_one =
 	    clear_one_for_compare(depth_compare && desc.info.pixel_format == vk::Format::eD16Unorm,
-	                          t_null_compare_funcs, unshadow_greater);
+	                          NullCompareFuncsSlot(), unshadow_greater);
 	const uint64_t key = static_cast<uint64_t>(desc.info.pixel_format) |
 	                     (static_cast<uint64_t>(type) << 32u) |
 	                     (static_cast<uint64_t>(compare_one ? 1u : 0u) << 40u);
@@ -932,7 +949,7 @@ ImageId TextureCache::GetNullImage(const ImageDesc& desc) {
 		Log::WriteToConsoleAndLog(fmt::format(
 		    "[DS_NULL_TEXTURE] format={} depth={} clear_one={} funcs={}\n",
 		    vk::to_string(desc.info.pixel_format), depth_compare ? 1u : 0u,
-		    compare_one ? 1u : 0u, t_null_compare_funcs));
+		    compare_one ? 1u : 0u, NullCompareFuncsSlot()));
 	}
 	return id;
 }
@@ -1443,9 +1460,11 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 	// finish previous GPU commands, preserve any GPU-authored bytes, invalidate
 	// the bindless table, and ONLY THEN retire obsolete same-address backing.
 	// Active render attachments and images with unrecoverable writes are excluded.
-	const char* alias_env = std::getenv("KYTY_WOLVERINE_RT_ALIAS_RECLAIM");
-	const bool reclaim_alias = alias_env != nullptr && alias_env[0] == '1' &&
-	                           alias_env[1] == '\0' &&
+	static const bool alias_reclaim_enabled = [] {
+		const char* alias_env = std::getenv("KYTY_WOLVERINE_RT_ALIAS_RECLAIM");
+		return alias_env != nullptr && alias_env[0] == '1' && alias_env[1] == '\0';
+	}();
+	const bool reclaim_alias = alias_reclaim_enabled &&
 	    binding == BindingType::RenderTarget && cached.usage.render_target &&
 	    !cached.usage.video_out && !cached.info.IsDepth() && !requested.IsDepth() &&
 	    requested.data.address == cached.info.data.address &&
@@ -1775,7 +1794,7 @@ static void RetainGpuArraySlices(std::vector<vk::BufferImageCopy>& copies,
 
 void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_offset) {
     DemonsPrelightTrace::Cache(m_scheduler.CurrentTick(),image,"upload_record",source_offset);
-    if(Config::GetShaderDumpFolder().filename()=="ds-lighting-dumps" &&
+    if(Config::IsDsLightingDump() &&
        image.info.data.address==0x208a30000ull){
         Log::WriteToConsoleAndLog(fmt::format("[DS_DISCARD_UPLOAD] guest=0x{:x} bytes={} version={} cpu_dirty={} buffer_modified={} source_offset={}\n",
             image.info.data.address,image.info.data.size,image.ContentVersion(),image.IsCpuDirty(),image.IsBufferModified(),source_offset));
@@ -2772,7 +2791,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, UniqueImageH
 	ImageId result {};
 	{
 		std::scoped_lock lock {m_lock};
-		const auto epoch = hint ? m_image_registration_epoch.load(std::memory_order_relaxed) : 0;
+		const auto epoch = m_image_registration_epoch.load(std::memory_order_relaxed);
 		if (hint && hint->image && hint->registration_epoch == epoch) {
 			const auto* image = m_slot_images.try_get(hint->image);
 			if (image && image->registered && !image->depth_id && !image->info.IsDepth() &&
@@ -2781,6 +2800,21 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, UniqueImageH
 			    SameBacking(image->info, desc.info, exact_format)) {
 				result = hint->image;
 				UfcPerf::NoteFastPath(UfcPerf::FastPath::UniqueImageOwner);
+			}
+		}
+		const size_t owner_slot = UniqueOwnerCacheIndex(desc.info.data.address);
+		if (!result && !desc.info.IsDepth() && !desc.info.HasStencil()) {
+			const auto& cached = m_unique_owner_cache[owner_slot];
+			if (cached.image && cached.epoch == epoch &&
+			    cached.address == desc.info.data.address && cached.size == desc.info.data.size) {
+				const auto* image = m_slot_images.try_get(cached.image);
+				if (image && image->registered && !image->depth_id && !image->info.IsDepth() &&
+				    !image->info.HasStencil() &&
+				    !(image->info.resources < desc.info.resources) &&
+				    SameBacking(image->info, desc.info, exact_format)) {
+					result = cached.image;
+					UfcPerf::NoteFastPath(UfcPerf::FastPath::UniqueImageOwner);
+				}
 			}
 		}
 		const bool used_hint = bool(result);
@@ -2823,7 +2857,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, UniqueImageH
 					}
 				}
 				result = id;
-				single_exact_owner = hint && candidates.size() == 1 && !image.depth_id &&
+				single_exact_owner = candidates.size() == 1 && !image.depth_id &&
 				    !image.info.IsDepth() && !image.info.HasStencil();
 			} else if (image.SafeToDownload() &&
 			           BcAlias::Matches(desc.info, image.info)) {
@@ -2918,12 +2952,17 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, UniqueImageH
 				result = {};
 			}
 		}
-		if (hint && !used_hint) {
-			// The original same-backing match is valid only while this is
-			// the region's sole candidate. Even a clean rival can become its writer.
-			*hint = single_exact_owner && result && m_slot_images[result].registered &&
-			        epoch == m_image_registration_epoch.load(std::memory_order_relaxed)
-			    ? UniqueImageHint {result, epoch} : UniqueImageHint {};
+		if (!used_hint) {
+			const bool valid_unique = single_exact_owner && result && m_slot_images[result].registered &&
+			                          epoch == m_image_registration_epoch.load(std::memory_order_relaxed);
+			if (valid_unique) {
+				m_unique_owner_cache[owner_slot] = {desc.info.data.address, desc.info.data.size, epoch, result};
+			}
+			if (hint) {
+				// The original same-backing match is valid only while this is
+				// the region's sole candidate. Even a clean rival can become its writer.
+				*hint = valid_unique ? UniqueImageHint {result, epoch} : UniqueImageHint {};
+			}
 		}
 		if (!result) {
 			// A separate image has no placement inside the previous owner's layout.
@@ -3215,7 +3254,7 @@ void TextureCache::CommitGpuWrite(Image& image) {
 	image.MarkGpuModified();
 	image.gpu_write_order = ++m_gpu_image_write_order;
     DemonsPrelightTrace::Cache(m_scheduler.CurrentTick(),image,"commit_gpu_write_claim");
-    if(Config::GetShaderDumpFolder().filename()=="ds-lighting-dumps" &&
+    if(Config::IsDsLightingDump() &&
        image.info.data.address==0x208a30000ull){
         Log::WriteToConsoleAndLog(fmt::format("[DS_DISCARD_GPU_WRITE] guest=0x{:x} bytes={} version={} order={}\n",
             image.info.data.address,image.info.data.size,image.ContentVersion(),image.gpu_write_order));
@@ -4024,9 +4063,10 @@ void TextureCache::InvalidateCpuAliases(uint64_t address, uint64_t size,
 	// the GPU owns the other rendered slices. The old whole-image dirty flag
 	// uploaded stale guest data over all layers on next use. The opt-in below
 	// retains GPU layers and releases watchers only over the touched CPU slices.
-	const char* layer_env = std::getenv("KYTY_DS_GPU_LAYER_KEEP");
-	const bool keep_gpu_layers = layer_env != nullptr && layer_env[0] == '1' &&
-	                             layer_env[1] == '\0';
+	static const bool keep_gpu_layers = [] {
+		const char* layer_env = std::getenv("KYTY_DS_GPU_LAYER_KEEP");
+		return layer_env != nullptr && layer_env[0] == '1' && layer_env[1] == '\0';
+	}();
 	const auto page_begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
 	const auto page_end   = Common::AlignUp(address + size, TRACKER_PAGE_SIZE);
 	for (const auto id: FindImagesInRegion(address, size, true)) {
@@ -4255,7 +4295,8 @@ bool TextureCache::IsRegionGpuModified(uint64_t address, uint64_t size) {
 	// Cache only topology, not GPU dirty state. Even a clean registered
 	// image may become a writer without a registration epoch change.
 	const bool cacheable = fast && size <= 16 * 1024 * 1024;
-	thread_local Common::EmptyOwnerRangeMemo empty_owners;
+	struct EmptyOwnersTag {};
+	auto& empty_owners = Common::FastTls::Slot<Common::EmptyOwnerRangeMemo, EmptyOwnersTag>::Get();
 	if (cacheable) {
 		const auto epoch = m_image_registration_epoch.load(std::memory_order_acquire);
 		if (size <= 4096 && address % 4096 + size <= 4096) {
@@ -4422,8 +4463,11 @@ bool TextureCache::PublishGpuImageForIndirectArgs(uint64_t address, uint64_t siz
 void TextureCache::RestoreMappedProtection(uint64_t address, uint64_t size) {
 	// This compatibility path is enabled only for PPSA01341. No other title's
 	// kernel map protections or image-cache tracking are altered.
-	const char* env = std::getenv("KYTY_DS_GPU_LAYER_KEEP");
-	if (env == nullptr || env[0] != '1' || env[1] != '\0') return;
+	static const bool keep_gpu_layers_restore = [] {
+		const char* env = std::getenv("KYTY_DS_GPU_LAYER_KEEP");
+		return env != nullptr && env[0] == '1' && env[1] == '\0';
+	}();
+	if (!keep_gpu_layers_restore) return;
 	address = Kernel::AddressFold::Fold(address);
 	if (!GuestRange {address, size}.Valid()) return;
 	m_page_manager.RestoreMappedProtection(address, size);
@@ -4444,9 +4488,10 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 		}
 	}
 	auto images = FindImagesInRegion(address, size, false);
-	const char* layer_env = std::getenv("KYTY_DS_GPU_LAYER_KEEP");
-	const bool keep_layers = layer_env != nullptr && layer_env[0] == '1' &&
-	                         layer_env[1] == '\0';
+	static const bool keep_layers = [] {
+		const char* layer_env = std::getenv("KYTY_DS_GPU_LAYER_KEEP");
+		return layer_env != nullptr && layer_env[0] == '1' && layer_env[1] == '\0';
+	}();
 	for (const auto id: images) {
 		auto owner = m_slot_images.try_get(id);
 		if (owner == nullptr) continue;
@@ -5076,7 +5121,7 @@ void TextureCache::ProcessDownloadImages() {
 }
 
 void SetNullCompareFuncs(uint32_t funcs) {
-	t_null_compare_funcs = funcs;
+	NullCompareFuncsSlot() = funcs;
 }
 
 } // namespace Libs::Graphics

@@ -52,6 +52,7 @@
 #include <cstring>
 #include <fmt/format.h>
 #include <limits>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -840,14 +841,20 @@ const char* DeferredDsCounterRefusal(RenderContext& context,
     return nullptr;
 }
 
-TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageResource&   resource,
-                                              const ShaderRecompiler::IR::DescriptorValue& value,
-                                              TextureDescMemo::Slot*                      slot) {
+void RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageResource&   resource,
+                                    const ShaderRecompiler::IR::DescriptorValue& value,
+                                    TextureDescMemo::Slot*                       slot,
+                                    TextureBinding&                              out) {
 	const ::Libs::Graphics::UfcPerf::StageScope measured_stage(::Libs::Graphics::UfcPerf::Stage::Images);
 	// A null comparison mask must never leak into another image or game.
 	struct ResetNullDepthCompare {
-		~ResetNullDepthCompare() { SetNullCompareFuncs(0u); }
-	} reset_null_depth_compare;
+		bool active;
+		~ResetNullDepthCompare() {
+			if (active) {
+				SetNullCompareFuncs(0u);
+			}
+		}
+	} reset_null_depth_compare {resource.depth_compare};
 	if (resource.atomic64 && !m_context.GetGraphics().shader_image_int64_atomics_enabled) {
 		EXIT("64-bit image atomics require shaderImageInt64Atomics\n");
 	}
@@ -857,26 +864,37 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 		ValidateStorageImageResource(resource);
 	}
 
+	out.image_id    = {};
+	out.image_view  = nullptr;
+	out.layout      = vk::ImageLayout::eUndefined;
+	out.mip_views.clear();
+	out.placeholder = false;
+
 	auto& texture_cache = m_context.GetTextureCache();
 	if (descriptor.IsNull()) {
 		if (m_context.GetGraphics().optional_features.null_descriptor &&
 		    !resource.depth_compare) {
-			return {.layout = vk::ImageLayout::eGeneral};
+			out.desc.info.data.address = 0;
+			out.desc.type              = TextureCache::BindingType::Texture;
+			out.layout                 = vk::ImageLayout::eGeneral;
+			return;
 		}
-		auto       desc = NullTextureDesc(resource, storage ? TextureCache::BindingType::Storage
+		out.desc        = NullTextureDesc(resource, storage ? TextureCache::BindingType::Storage
 		                                                    : TextureCache::BindingType::Texture);
-		const auto id   = texture_cache.FindImage(desc);
-		return {.image_id = id, .desc = std::move(desc), .placeholder = true};
+		out.image_id    = texture_cache.FindImage(out.desc);
+		out.placeholder = true;
+		return;
 	}
 
-	TextureDescEntry        computed;
-	const TextureDescEntry* entry = slot != nullptr ? TextureDescMemo::Find(*slot, resource, value) : nullptr;
+	std::optional<TextureDescEntry> computed;
+	const TextureDescEntry*         entry =
+	    slot != nullptr ? TextureDescMemo::Find(*slot, resource, value) : nullptr;
 	if (entry == nullptr) {
-		computed = ComputeTextureDesc(resource, descriptor);
-		entry    = slot != nullptr ? &TextureDescMemo::Store(*slot, resource, value, std::move(computed))
-		                           : &computed;
+		computed.emplace(ComputeTextureDesc(resource, descriptor));
+		entry = slot != nullptr ? &TextureDescMemo::Store(*slot, resource, value, std::move(*computed))
+		                        : &*computed;
 	}
-	auto       desc               = entry->desc;
+	out.desc                      = entry->desc;
 	const bool shader_conversion  = entry->shader_conversion;
 	const auto pixel_format       = entry->pixel_format;
 	const auto view_format        = entry->view_format;
@@ -887,9 +905,9 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	}();
 	// View placement and competing GPU writers still go through the full
 	// lookup. This also keeps storage, stencil and depth out of the memo.
-	auto* owner = memo_owner && slot && !storage && !desc.info.IsDepth() && !desc.info.HasStencil()
+	auto* owner = memo_owner && slot && !storage && !out.desc.info.IsDepth() && !out.desc.info.HasStencil()
 	    ? &slot->owner : nullptr;
-	auto       id                  = texture_cache.FindImage(desc, shader_conversion, owner);
+	auto       id                  = texture_cache.FindImage(out.desc, shader_conversion, owner);
 	auto*      image               = &texture_cache.GetImage(id);
 	const bool stencil_association = static_cast<bool>(image->depth_id);
 	if (stencil_association) {
@@ -897,9 +915,9 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 			// The guest view is relative to the stencil plane, while the native
 			// view is relative to the entire depth/stencil attachment.
 			const auto& plane = image->stencil_subresources;
-			desc.view_info.base_level += plane.base_level;
-			desc.view_info.base_layer += plane.base_layer;
-			desc.view_info.aspect = vk::ImageAspectFlagBits::eStencil;
+			out.desc.view_info.base_level += plane.base_level;
+			out.desc.view_info.base_layer += plane.base_layer;
+			out.desc.view_info.aspect = vk::ImageAspectFlagBits::eStencil;
 		}
 		id = image->depth_id;
 	} else if (image->info.IsDepth()) {
@@ -907,14 +925,22 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 			EXIT("depth target cannot be bound as a storage image\n");
 		}
 		ValidateSampledDepthBinding(resource, descriptor, *image, pixel_format,
-		                            desc.info.data.size);
+		                            out.desc.info.data.size);
 	} else if (storage) {
 		ValidateStorageColorView(image->info.pixel_format, view_format, descriptor.DstSelXYZW());
 	} else {
 		(void)SelectSampledColorView(image->info.pixel_format, pixel_format,
 		                             descriptor.DstSelXYZW());
 	}
-	return {id, nullptr, std::move(desc)};
+	out.image_id = id;
+}
+
+TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageResource&   resource,
+                                              const ShaderRecompiler::IR::DescriptorValue& value,
+                                              TextureDescMemo::Slot*                       slot) {
+	TextureBinding out;
+	ResolveTexture(resource, value, slot, out);
+	return out;
 }
 
 static vk::Sampler NativeSampler(RenderContext&                       context,
@@ -1226,17 +1252,23 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	                  ? m_texture_desc_memo.SlotsFor(&program, program.info.images.size()).data()
 	                  : nullptr;
 	for (uint32_t i = 0; i < program.info.images.size(); i++) {
-        if (program.info.images[i].bindless) {
-            prepared.images[i] = {}; // no static descriptor: shared dynamic set1
-            continue;
-        }
-		SetNullCompareFuncs(NullDepthCompareFuncs(program, snapshot, i));
-		auto binding = ResolveTexture(program.info.images[i], snapshot.images[i],
-		                              slots != nullptr ? &slots[i] : nullptr);
+		const auto& resource = program.info.images[i];
+		auto&       binding  = prepared.images[i];
+		if (resource.bindless) {
+			binding.image_id               = {};
+			binding.image_view             = nullptr;
+			binding.desc.info.data.address = 0;
+			binding.layout                 = vk::ImageLayout::eUndefined;
+			binding.mip_views.clear();
+			binding.placeholder            = false;
+			continue; // no static descriptor: shared dynamic set1
+		}
+		if (resource.depth_compare) {
+			SetNullCompareFuncs(NullDepthCompareFuncs(program, snapshot, i));
+		}
+		ResolveTexture(resource, snapshot.images[i], slots != nullptr ? &slots[i] : nullptr,
+		               binding);
 		BindImage(binding.image_id, binding.desc.type == TextureCache::BindingType::Storage);
-		binding.mip_views.swap(prepared.images[i].mip_views);
-		binding.mip_views.clear();
-		prepared.images[i] = std::move(binding);
 	}
 	prepared.samplers.reserve(program.info.samplers.size());
 	for (uint32_t i = 0; i < program.info.samplers.size(); i++) {
@@ -1466,11 +1498,23 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		pack_memory_offset(index, buffer_offset);
 	}
 	prepared.flattened_srt_capacity = 0;
+	prepared.deferred_native_srt.reset();
 	if (layout.descriptor_counts[static_cast<size_t>(BindingKind::FlattenedSrt)] != 0) {
         if (snapshot.native_srt) {
             EXIT_IF(!prepared.bindless_patches.empty());
             const auto& copy = *snapshot.native_srt;
             prepared.flattened_srt = vk::DescriptorBufferInfo{copy.buffer->Handle(), copy.offset, copy.bytes};
+        } else if (!snapshot.deferred_native_words.empty() && prepared.bindless_patches.empty()) {
+            auto native = m_context.GetBufferCache().CaptureDeferredNativeShaderWords(
+                snapshot.flattened_srt, snapshot.deferred_native_words, m_bindless_srt);
+            if (native) {
+                prepared.flattened_srt = vk::DescriptorBufferInfo{
+                    native->buffer->Handle(), native->offset, native->bytes};
+                prepared.deferred_native_srt = std::move(native);
+            } else {
+                prepared.flattened_srt = NativeUpload(m_context, m_bindless_srt,
+                                                       prepared.flattened_srt_upload);
+            }
         } else if (prepared.bindless_patches.empty()) {
             prepared.flattened_srt = NativeUpload(m_context, snapshot.flattened_srt,
                                                    prepared.flattened_srt_upload);
@@ -1486,7 +1530,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
             prepared.flattened_srt = NativeUpload(m_context, m_bindless_srt,
                                                    prepared.flattened_srt_upload);
         }
-        if (program.info.mesh_emulation && !snapshot.native_srt && prepared.bindless_patches.empty())
+        if (program.info.mesh_emulation && !snapshot.native_srt && !prepared.deferred_native_srt && prepared.bindless_patches.empty())
             prepared.flattened_srt_capacity = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream).Size();
 	}
 	if (layout.descriptor_counts[static_cast<size_t>(BindingKind::ShaderData)] != 0) {
@@ -1569,9 +1613,11 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 				auto* slots = (BindMemo::Bits() & BindMemo::TextureDesc) != 0
 				                  ? m_texture_desc_memo.SlotsFor(&program, program.info.images.size()).data()
 				                  : nullptr;
-				SetNullCompareFuncs(NullDepthCompareFuncs(program, snapshot, i));
-				images[i] = ResolveTexture(program.info.images[i], snapshot.images[i],
-				                           slots != nullptr ? &slots[i] : nullptr);
+				if (program.info.images[i].depth_compare) {
+					SetNullCompareFuncs(NullDepthCompareFuncs(program, snapshot, i));
+				}
+				ResolveTexture(program.info.images[i], snapshot.images[i],
+				               slots != nullptr ? &slots[i] : nullptr, images[i]);
 				// NullDescriptor-capable devices may legitimately resolve a missing
 				// guest image to VkDescriptorImageInfo without a cache image.
 				if (images[i].image_id) {
@@ -1782,7 +1828,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
                                     const PipelineCache::Pipeline&     pipeline,
                                     std::span<PreparedBindings* const> prepared_bindings) {
 	PrepareBindingWrites(buffer, pipeline_bind_point, pipeline, prepared_bindings);
-	RecordBindings(buffer.Handle(), pipeline_bind_point, pipeline);
+	RecordBindings(buffer.BindHandle(), pipeline_bind_point, pipeline);
 }
 
 void RenderExecutor::PrepareBindingWrites(CommandBuffer&                     buffer,
@@ -1833,7 +1879,7 @@ void RenderExecutor::PrepareBindingWrites(CommandBuffer&                     buf
 			prepared->write_preparation_tick = tick;
 		}
 	}
-	if(DemonsSrtHot::Enabled()){
+	if(DemonsSrtHot::Enabled() && !GpuPipeline::OnBack()){
 		const auto tick=m_context.GetCommandScheduler().CurrentTick();
 		for(const auto* prepared:prepared_bindings){
 			if(!prepared||!prepared->runtime||!*prepared->runtime)continue;
@@ -1845,8 +1891,8 @@ void RenderExecutor::PrepareBindingWrites(CommandBuffer&                     buf
 			}
 		}
 	}
-	// Transitions below may end the open render pass; they always target the primary buffer.
-	auto   vk_buffer        = buffer.Handle();
+	// Transitions below may end the open render pass; acquire Handle() lazily only when
+	// a GDS barrier or image layout transition actually records commands into the primary buffer.
 	size_t image_descriptor_count = 0;
 	size_t write_count      = 0;
 	auto&  push_data        = m_pending_push_data;
@@ -2042,7 +2088,7 @@ void RenderExecutor::PrepareBindingWrites(CommandBuffer&                     buf
 		if (descriptors.gds.buffer != nullptr) {
 			buffer.EndRendering(PassEnd::ShaderWrite);
 			const auto barrier = MakeGdsDependency(descriptors.gds.buffer);
-			vk_buffer.pipelineBarrier(
+			buffer.Handle().pipelineBarrier(
 			    vk::PipelineStageFlagBits::eHost | vk::PipelineStageFlagBits::eTransfer |
 			        vk::PipelineStageFlagBits::eAllGraphics |
 			        vk::PipelineStageFlagBits::eComputeShader,
@@ -2061,7 +2107,7 @@ void RenderExecutor::PrepareBindingWrites(CommandBuffer&                     buf
                     ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
                     : vk::ImageLayout::eShaderReadOnlyOptimal;
                 if (image->backing.state.layout != layout) {
-                    image->Transit(layout, vk::AccessFlagBits2::eShaderRead, {}, vk_buffer);
+                    image->Transit(layout, vk::AccessFlagBits2::eShaderRead, {}, buffer.Handle());
                 }
             }
         }
@@ -2101,7 +2147,7 @@ void RenderExecutor::PrepareBindingWrites(CommandBuffer&                     buf
 				              storage ? vk::AccessFlagBits2::eShaderRead |
 				                            vk::AccessFlagBits2::eShaderWrite
 				                      : vk::AccessFlagBits2::eShaderRead,
-				              range, vk_buffer);
+				              range, buffer.Handle());
 			} else if (image.binding.is_target) {
 				const auto layout = image.binding.attachment_layout;
 				EXIT_IF(layout == vk::ImageLayout::eUndefined);
@@ -2118,21 +2164,21 @@ void RenderExecutor::PrepareBindingWrites(CommandBuffer&                     buf
 				              image.binding.attachment_access | vk::AccessFlagBits2::eShaderRead |
 				                  (image.binding.shader_write ? vk::AccessFlagBits2::eShaderWrite
 				                                              : vk::AccessFlags2 {}),
-				              {}, vk_buffer);
+				              {}, buffer.Handle());
 			} else if (image.binding.force_general && !image.info.IsDepth()) {
 				const vk::AccessFlags2 storage_access = image.binding.shader_write
 				                                            ? vk::AccessFlagBits2::eShaderWrite
 				                                            : vk::AccessFlags2 {};
 				image.Transit(vk::ImageLayout::eGeneral,
-				              vk::AccessFlagBits2::eShaderRead | storage_access, {}, vk_buffer);
+				              vk::AccessFlagBits2::eShaderRead | storage_access, {}, buffer.Handle());
 			} else if (storage) {
 				image.Transit(vk::ImageLayout::eGeneral,
 				              vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
-				              range, vk_buffer);
+				              range, buffer.Handle());
 			} else {
 				image.Transit(image.info.IsDepth() ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
 				                                   : vk::ImageLayout::eShaderReadOnlyOptimal,
-				              vk::AccessFlagBits2::eShaderRead, range, vk_buffer);
+				              vk::AccessFlagBits2::eShaderRead, range, buffer.Handle());
 			}
 			binding.layout = image.backing.state.layout;
 		}
@@ -2184,6 +2230,9 @@ void RenderExecutor::PrepareBindingWrites(CommandBuffer&                     buf
 						if (kind == BindingKind::FlattenedSrt) {
 							if (prepared->runtime->resources->native_srt) {
 								m_pending_native_srt.push_back(prepared->runtime->resources->native_srt);
+							}
+							if (prepared->deferred_native_srt) {
+								m_pending_native_srt.push_back(prepared->deferred_native_srt);
 							}
 							view = &descriptors.flattened_srt;
 						} else if (kind == BindingKind::ShaderData) {

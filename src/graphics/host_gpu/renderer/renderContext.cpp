@@ -98,7 +98,7 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 	}
 	// KYTY_GPU_PIPELINE: a fault the front takes (its SRT walk read GPU-written memory) is handled
 	// with the record thread drained, like every other renderer access of the front.
-	GpuPipeline::DrainForFront();
+	GpuPipeline::DrainForFront(GpuPipeline::DrainCause::Other, 21u);
 	if (access == PageFaultAccess::Write) {
         if(RayOrigin::Enabled()&&RayOrigin::CandidatePage(fault_vaddr)){
             RayOrigin::history.Fault(fault_vaddr,RayOrigin::fault_context,ReadRayOrigin,
@@ -280,6 +280,7 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 		unmap();
 		return;
 	}
+	GpuPipeline::g_sync_src_unmap.fetch_add(1u, std::memory_order_relaxed);
 	m_gpu->SendCommandSync(unmap);
 }
 
@@ -288,6 +289,8 @@ void RenderContext::PrepareBda() {
 		Log::WriteToConsoleAndLog("GPU: using buffer device address (BDA) shader memory access.\n");
 		m_bda_logged = true;
 	}
+	// Flush any render-pass-preserving stream overlays to backing buffers before BDA access.
+	m_buffer_cache.FlushStreamOverlays(0, 0, false);
 	// Grow the sized page table to the mapped high-water before this draw prepares its bindings.
 	m_buffer_cache.GrowBdaTableToMapped();
 	std::shared_lock lock(m_mapped_ranges_mutex);

@@ -2,6 +2,7 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptorSetReuse.h"
 
 #include "common/assert.h"
+#include "common/fastTls.h"
 
 #include <xxhash.h>
 
@@ -102,7 +103,8 @@ vk::DescriptorSet DescriptorSetReuse::Find(uint64_t tick, vk::DescriptorSetLayou
 
 uint64_t DescriptorSetReuse::Digest(vk::DescriptorSetLayout                  layout,
                                     std::span<const vk::WriteDescriptorSet> writes) {
-	thread_local std::vector<uint64_t> words;
+	struct DigestWordsTag {};
+	auto& words = Common::FastTls::Slot<std::vector<uint64_t>, DigestWordsTag>::Get();
 	words.clear();
 	words.push_back(HandleBits(layout));
 	for (const auto& write: writes) {

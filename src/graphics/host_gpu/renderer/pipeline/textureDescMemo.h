@@ -5,6 +5,7 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <unordered_map>
@@ -57,10 +58,20 @@ public:
 		return slot.entry;
 	}
 
-	void Clear() { m_programs.clear(); }
+	void Clear() {
+		m_programs.clear();
+		m_mru = {};
+		m_mru_next = 0;
+	}
 	[[nodiscard]] size_t Programs() const { return m_programs.size(); }
 
 private:
+	struct MruEntry {
+		const void*        program = nullptr;
+		std::vector<Slot>* slots   = nullptr;
+	};
+	std::array<MruEntry, 4>                            m_mru {};
+	uint32_t                                           m_mru_next = 0;
 	std::unordered_map<const void*, std::vector<Slot>> m_programs;
 };
 

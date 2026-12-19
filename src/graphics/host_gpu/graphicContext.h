@@ -55,6 +55,7 @@ struct OptionalDeviceFeatures {
 	// --gpu-indirect: Vulkan 1.1 shaderDrawParameters plus core drawIndirectFirstInstance.
 	bool gpu_indirect_draws  = false;
 	bool multi_draw_indirect = false; // core multiDrawIndirect
+	bool draw_indirect_count = false; // Vulkan 1.2 drawIndirectCount
 	bool shader_resource_min_lod = false; // core shaderResourceMinLod
 };
 

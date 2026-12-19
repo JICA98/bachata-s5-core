@@ -1177,9 +1177,8 @@ static void ProbeDsLightingBuffers(RenderContext& context, const PreparedBinding
 		// Persist the exact bytes of this bound GPU buffer, not only a five-word
 		// histogram. This data distinguishes empty lists from wrong addresses
 		// and enables offline decoding of the guest light structures.
-		const auto root = Config::GetShaderDumpFolder();
-		if (!root.empty() && root.filename() == "ds-lighting-dumps") {
-			const auto folder = root / "buffers";
+		if (Config::IsDsLightingDump()) {
+			const auto folder = Config::GetShaderDumpFolder() / "buffers";
 			std::error_code ec;
 			std::filesystem::create_directories(folder, ec);
 			if (!ec) {
@@ -1362,8 +1361,52 @@ GpuPipeline::Prefetch RenderExecutor::PrefetchDispatchDirect(
 	out.input_info = DirectDispatchInputInfo(cs_regs, thread_group_x, thread_group_y,
 	                                         thread_group_z, mode, async_compute);
 	PipelineProbe::BeginItem();
+	out.exact_small_producer = false;
 	out.program = m_context.GetPipelineCache().GetComputeProgram(
-	    cs_regs, buffer.GetRegisters().GetShaderRegisters(), out.input_info);
+	    cs_regs, buffer.GetRegisters().GetShaderRegisters(), out.input_info, nullptr,
+	    &out.exact_small_producer);
+	NoteComputeItem(out.input_info);
+	out.copies.Own(out.input_info.stage);
+	return GpuPipeline::Prefetch::Prepared;
+}
+
+GpuPipeline::Prefetch RenderExecutor::PrefetchDispatchIndirect(
+    CommandBuffer& buffer, uint64_t args_addr, uint32_t mode, bool async_compute,
+    GpuPipeline::PreparedComputeProgram& out) {
+	if (args_addr == 0 || (args_addr & 3u) != 0 ||
+	    (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0) {
+		return GpuPipeline::Prefetch::Inline;
+	}
+	const auto& cs_regs = buffer.GetShaders().GetCs();
+	if (cs_regs.cs_regs.data_addr == 0) {
+		return GpuPipeline::Prefetch::NoWalk;
+	}
+	out.input_info                       = {};
+	out.input_info.async_compute         = async_compute;
+	out.input_info.indirect_args_address = args_addr;
+	out.input_info.bvh_live              = LiveBvhOptions();
+	out.input_info.lane_branch_live      = LiveLaneBranches();
+	out.input_info.dead_lane_live        = LiveDeadLane();
+	out.input_info.rt_half_live          = RtHalfFor(LiveRtHalf(), m_context.GetBufferCache().RetraceBuffer() != nullptr);
+	out.input_info.rt_fill_live          = LiveRtFill();
+	if ((out.input_info.rt_half_live == 3u ||
+	     (out.input_info.rt_half_live == 0u && HalfRateTiles::EnvMode() == HalfRateTiles::kModeAdaptive)) &&
+	    out.input_info.rt_fill_live == HalfRateTiles::kFillRetracePass) {
+		out.input_info.rt_fill_live = HalfRateTiles::kFillNearest4;
+	}
+	PipelineProbe::BeginItem();
+	out.exact_small_producer = false;
+	out.omitted_empty        = false;
+	bool omitted_empty       = false;
+	out.program              = m_context.GetPipelineCache().GetComputeProgram(
+        cs_regs, buffer.GetRegisters().GetShaderRegisters(), out.input_info, &omitted_empty);
+	if (omitted_empty) {
+		out.omitted_empty = true;
+		return GpuPipeline::Prefetch::Prepared;
+	}
+	if (out.input_info.half_rate_tiles == HalfRateTiles::kVariantAdaptive) {
+		return GpuPipeline::Prefetch::Inline;
+	}
 	NoteComputeItem(out.input_info);
 	out.copies.Own(out.input_info.stage);
 	return GpuPipeline::Prefetch::Prepared;
@@ -2063,12 +2106,13 @@ void RetagDsRecordedComputeWrites(RenderContext& context, const PreparedBindings
 		const auto& source = bindings.buffer_sources[write.descriptor_index];
 		if (source.address && source.size) {
 			cache.RetagShaderWrite(source.address, source.size, preparation_tick);
-			if(DemonsSrtHot::Enabled() && GuestGpu::IsGpuThread() &&
-			    !GpuPipeline::Enabled() && GpuPipeline::BackIfCreated()==nullptr) {
-				uint64_t folded=0;
-				if(Kernel::AddressFold::FoldSpan(source.address,source.size,&folded))
+			uint64_t folded=0;
+			if(Kernel::AddressFold::FoldSpan(source.address,source.size,&folded)) {
+				if(DemonsSrtHot::Enabled() &&
+				    (GpuPipeline::OnBack() || GuestGpu::IsGpuThread())) {
 					MeasuredIndirectRead::candidates.Remember(folded,source.size,
 					    context.GetCommandScheduler().CurrentTick(),bindings.runtime->program->shader_hash);
+				}
 			}
 		}
 	}
@@ -2387,7 +2431,7 @@ static void CaptureDsRelightMaskWriter(RenderContext& context, const PreparedBin
 	const auto frame = context.GetGpu().GetFrameNum();
 	const bool focus=DsTransitionEnabled();
 	if ((!focus&&(!DsCoefficientCaptureDue(frame)||ds_relight_mask.frame==frame)) ||
-	    Config::GetShaderDumpFolder().filename() != "ds-lighting-dumps") return;
+	    !Config::IsDsLightingDump()) return;
 	for (const auto& buffer: program.info.buffers) {
 		const auto slot = buffer.descriptor_index;
 		if (!buffer.written || slot >= bindings.buffer_sources.size()) continue;
@@ -2584,9 +2628,8 @@ static nlohmann::json CaptureDsRelightInputs(RenderContext& context, const Prepa
 	report["ray_buffer_adjustment"] = adjustment;
 	const auto& ray_source = bindings.buffer_sources[ray_slot];
 	auto& ray_cache = context.GetBufferCache();
-	const auto root = Config::GetShaderDumpFolder();
-	if (!root.empty() && root.filename() == "ds-lighting-dumps") {
-		const auto folder = root / "queue-state";
+	if (Config::IsDsLightingDump()) {
+		const auto folder = Config::GetShaderDumpFolder() / "queue-state";
 		std::error_code ec;
 		std::filesystem::create_directories(folder, ec);
 		if (!ec) {
@@ -2750,7 +2793,7 @@ void CaptureDsRadianceComputeWriter(RenderContext& context, const PreparedBindin
 	const auto frame = context.GetGpu().GetFrameNum();
 	if (program.shader_hash == DsProbeProjector || !DsCoefficientCaptureDue(frame) ||
 	    (ds_radiance_writer.frame == frame && ds_radiance_writer.attempts >= 2) ||
-	    Config::GetShaderDumpFolder().filename() != "ds-lighting-dumps") return;
+	    !Config::IsDsLightingDump()) return;
 	for (size_t slot = 0; slot < std::min(bindings.images.size(), program.info.images.size()); ++slot) {
 		const auto& binding = bindings.images[slot];
 		const auto& range = binding.desc.info.data;
@@ -2821,7 +2864,7 @@ void CaptureDsProbeSourceWrite(RenderContext& context, const PreparedBindings& b
 	    !DsTraceEnabled()) return;
 	const auto frame = context.GetGpu().GetFrameNum();
 	if (!DsCoefficientCaptureDue(frame) ||
-	    Config::GetShaderDumpFolder().filename() != "ds-lighting-dumps") return;
+	    !Config::IsDsLightingDump()) return;
 	static int32_t last_frame = -1;
 	static uint32_t count = 0;
 	if (frame != last_frame) {
@@ -2889,7 +2932,7 @@ std::optional<DsCoefficientDispatch> BeginDsCoefficientDispatch(
 	if (program.shader_hash != DsCoefficientWriter || !DsTraceEnabled()) return {};
 	const auto frame = context.GetGpu().GetFrameNum();
 	if (!DsCoefficientCaptureDue(frame) ||
-	    Config::GetShaderDumpFolder().filename() != "ds-lighting-dumps") return {};
+	    !Config::IsDsLightingDump()) return {};
 	const auto& resources = *bindings.runtime->resources;
 	for (const auto& resource : program.info.buffers) {
 		const auto slot = resource.descriptor_index;
@@ -3267,8 +3310,8 @@ static void ProbeDsAtlasInputs(RenderContext& context, const PreparedBindings& b
 	                    bindings.buffer_sources[0].address, bindings.buffer_sources[0].size);
 	LogDsBufferProducer(frame, program.shader_hash, 0, "atlas_coefficients", 1,
 	                    bindings.buffer_sources[1].address, bindings.buffer_sources[1].size);
-	const auto root = Config::GetShaderDumpFolder();
-	if (root.filename() != "ds-lighting-dumps") {
+	const auto& root = Config::GetShaderDumpFolder();
+	if (!Config::IsDsLightingDump()) {
 		report("dump_directory_unavailable");
 		return;
 	}
@@ -4286,7 +4329,7 @@ static std::map<uint64_t,std::set<uint64_t>> count_program_addresses;
 static std::optional<nlohmann::json> BeginDsCountProducer(
     RenderContext& context, const PreparedBindings& bindings, uint64_t submit, uint64_t program_address) {
     namespace D=DemonsDominantGeometry;
-    if (!DsTraceEnabled() || Config::GetShaderDumpFolder().filename() != "ds-lighting-dumps") return {};
+    if (!DsTraceEnabled() || !Config::IsDsLightingDump()) return {};
     const auto& program=*bindings.runtime->program;
     if(program.shader_hash==DemonsCountExecProbe::Shader || program.shader_hash==0x3b7e54e11ee65120ull)
         count_program_addresses[program.shader_hash].insert(program_address);
@@ -4916,7 +4959,7 @@ static void CaptureDsGeometryWriter(RenderContext& context,
                                     std::array<uint32_t,3> groups,
                                     vk::Buffer indirect = {}, uint64_t indirect_offset = 0) {
     namespace D = DemonsDominantGeometry;
-    if (!DsTraceEnabled() || Config::GetShaderDumpFolder().filename() != "ds-lighting-dumps") return;
+    if (!DsTraceEnabled() || !Config::IsDsLightingDump()) return;
     static uint32_t files = 0, upstream_files = 0;
 
     const auto frame = context.GetGpu().GetFrameNum();
@@ -5100,7 +5143,7 @@ static void CaptureDsRayHitProducer(RenderContext& context,
                                     bool groups_valid) {
 	const auto& program = *bindings.runtime->program;
 	if (!DemonsPcDppPolicy::CaptureProducer(DsTraceEnabled(), program.shader_hash) ||
-	    Config::GetShaderDumpFolder().filename() != "ds-lighting-dumps") return;
+	    !Config::IsDsLightingDump()) return;
 	const auto frame = context.GetGpu().GetFrameNum();
 	const auto& gate = DemonsAdaptiveCapture::Current();
 	const bool onset = gate.DarkOnsetDue(frame);
@@ -6145,7 +6188,7 @@ static void CaptureDsLightBridge(RenderContext& context, const PreparedBindings&
     const bool root=DemonsPrelightTrace::Enabled();
 	if (!DsTraceEnabled() ||
 	    (!root && !before && (!groups_valid || groups[0] == 0 || groups[1] == 0 || groups[2] == 0)) ||
-	    Config::GetShaderDumpFolder().filename() != "ds-lighting-dumps") return;
+	    !Config::IsDsLightingDump()) return;
 	const int32_t frame = context.GetGpu().GetFrameNum();
 	const auto& gate = DemonsAdaptiveCapture::Current();
 	// The HDR producer queue may run BEFORE the coefficient/atlas pair
@@ -6695,9 +6738,8 @@ bool RenderExecutor::ProbeDsMaterialLight(const PreparedBindings& bindings, uint
 
 static void SaveDsQueueFile(const std::string& name, const char* subdir, const void* data,
                             size_t size) {
-	const auto root = Config::GetShaderDumpFolder();
-	if (root.filename() != "ds-lighting-dumps") return;
-	const auto folder = root / subdir;
+	if (!Config::IsDsLightingDump()) return;
+	const auto folder = Config::GetShaderDumpFolder() / subdir;
 	std::error_code ec;
 	std::filesystem::create_directories(folder, ec);
 	if (!ec) {
@@ -7146,17 +7188,23 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	const auto& sh_regs = ctx.GetShaderRegisters();
 	const bool  use_thread_dimensions = (mode & DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0;
 
-	ShaderComputeInputInfo input_info {};
-	ShaderProgram          compute_program;
-	IndirectDrawFixup::DispatchRecord descriptor_dispatch;
-    bool exact_small_producer=false;
-	const auto srt_reports_before = DemonsSrtHot::dispatch_read_reports;
-	if (auto* prepared = GpuPipeline::t_prepared_compute; prepared != nullptr) {
+	std::optional<ShaderComputeInputInfo> local_input_info;
+	auto* const                           prepared = GpuPipeline::CurrentPreparedCompute();
+	ShaderComputeInputInfo&               input_info =
+	    prepared != nullptr ? prepared->input_info : local_input_info.emplace();
+	ShaderProgram                         compute_program;
+	IndirectDrawFixup::DispatchRecord     descriptor_dispatch;
+	bool                                  exact_small_producer = false;
+	const unsigned srt_reports_before =
+	    __builtin_expect(prepared == nullptr && DemonsSrtHot::g_dispatch_read_any.load(std::memory_order_relaxed), 0)
+	        ? DemonsSrtHot::dispatch_read_reports
+	        : 0u;
+	if (prepared != nullptr) {
 		// KYTY_GPU_PIPELINE: the front walked this dispatch's SRT (PrefetchDispatchDirect).
-		input_info      = prepared->input_info;
-		compute_program = prepared->program;
+		compute_program      = prepared->program;
+		exact_small_producer = prepared->exact_small_producer;
 	} else {
-		EXIT_IF(GpuPipeline::OnBack() && WalkFan::t_prewalk == nullptr); // walks there only with KYTY_GPU_FAN
+		EXIT_IF(GpuPipeline::OnBack() && WalkFan::PrewalkSlot() == nullptr); // walks there only with KYTY_GPU_FAN
 		input_info = DirectDispatchInputInfo(cs_regs, thread_group_x, thread_group_y,
 		                                     thread_group_z, mode, async_compute);
 		if (DemonsSrtHot::Enabled() && GuestGpu::IsGpuThread() && !GpuPipeline::Enabled() &&
@@ -7234,7 +7282,8 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 
 	const auto& program   = *input_info.stage.program;
 	const auto& resources = *input_info.stage.resources;
-	if (program.shader_hash == DemonsSrtHot::DispatchReadShader &&
+	if (__builtin_expect(prepared == nullptr && program.shader_hash == DemonsSrtHot::DispatchReadShader &&
+	                     DemonsSrtHot::g_dispatch_read_any.load(std::memory_order_relaxed), 0) &&
 	    DemonsSrtHot::dispatch_read_reports == srt_reports_before + 1) {
 		LogDsCleanDispatchUse(input_info, submit_id, mode);
 	}
@@ -7276,6 +7325,54 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 			     std::max(cs_regs.cs_regs.num_thread_y, 1u),
 			     std::max(cs_regs.cs_regs.num_thread_z, 1u), thread_group_x, thread_group_y,
 			     thread_group_z);
+		}
+	}
+
+	// Render-pass-preserving host-coherent stream overlay bypass for ExactSmallProducer::Shader
+	// (0x22e03286): executes small descriptor/table copies on CPU into SmallReadStream BEFORE
+	// EndRendering, eliminating ~180 compute dispatches/frame and G-buffer GMEM render-pass splits.
+	if (!use_thread_dimensions && thread_group_y == 1u && thread_group_z == 1u &&
+	    !descriptor_dispatch.buffer && input_info.stage.program != nullptr &&
+	    input_info.stage.program->shader_hash == ExactSmallProducer::Shader &&
+	    input_info.stage.resources != nullptr &&
+	    &buffer == &m_context.GetCommandScheduler().Current()) {
+		const auto& ud = input_info.stage.resources->user_data;
+		if (ud.size() == 12u && ud[2] >= 1u && ud[6] >= 1u &&
+		    (ud[1] >> 16u) == 4u && (ud[5] >> 16u) == 4u && (ud[9] >> 16u) == 16u &&
+		    ud[3] == 0x00014004u && ud[7] == 0x00014004u && ud[11] == 0x0004dfacu && ud[10] == 1u) {
+			const uint64_t src_raw = (uint64_t {ud[1] & 0xffffu} << 32u) | ud[0];
+			const uint64_t dst_raw = (uint64_t {ud[5] & 0xffffu} << 32u) | ud[4];
+			const uint64_t par_raw = (uint64_t {ud[9] & 0xffffu} << 32u) | ud[8];
+			uint64_t src_f = 0, dst_f = 0, par_f = 0;
+			if (Kernel::AddressFold::FoldSpan(src_raw, uint64_t {ud[2]} * 4u, &src_f) &&
+			    Kernel::AddressFold::FoldSpan(dst_raw, uint64_t {ud[6]} * 4u, &dst_f) &&
+			    Kernel::AddressFold::FoldSpan(par_raw, 16u, &par_f) &&
+			    m_context.GetBufferCache().TryBypassExactSmallProducer(
+			        src_f, dst_f, par_f, ud[2], ud[6], thread_group_x)) {
+				ResetBindings();
+				return;
+			}
+		}
+	}
+
+	// Render-pass-preserving host-coherent stream overlay bypass for cs 0xa5cc266154146c2e
+	// (17-instruction memset32 buffer fill, ~419 dispatches/s): writes straight into guest backing
+	// or SmallReadStream BEFORE EndRendering, killing compute dispatches and 0x2fb57ff00 stalls.
+	if (!use_thread_dimensions && thread_group_y == 1u && thread_group_z == 1u &&
+	    !descriptor_dispatch.buffer && input_info.stage.program != nullptr &&
+	    input_info.stage.program->shader_hash == 0xa5cc266154146c2eull &&
+	    input_info.stage.resources != nullptr &&
+	    input_info.stage.resources->user_data.size() >= 2u &&
+	    input_info.stage.resources->buffers.size() == 1u &&
+	    &buffer == &m_context.GetCommandScheduler().Current()) {
+		const auto& ud = input_info.stage.resources->user_data;
+		const uint64_t root_raw = (uint64_t {ud[1]} << 32u) | uint64_t {ud[0]};
+		uint64_t root_f = 0;
+		if (Kernel::AddressFold::FoldSpan(root_raw, 8u, &root_f) &&
+		    m_context.GetBufferCache().TryBypassSmallFillProducer(
+		        root_f, input_info.stage.resources->buffers[0].dwords, thread_group_x)) {
+			ResetBindings();
+			return;
 		}
 	}
 
@@ -7366,7 +7463,6 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
     auto v4_trace=BeginDsV4Light(m_context,bindings,input_info,p8_frame,submit_id,{thread_group_x,thread_group_y,thread_group_z},true,p8_use);
 	auto indirect_producer = BeginDsIndirectProducer(m_context, bindings, input_info, submit_id,
 	    compute_program.module, {thread_group_x, thread_group_y, thread_group_z});
-	auto              vk_buffer        = buffer.Handle();
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
 	bool has_storage_writes = bindings.shared_memory.buffer != nullptr ||
@@ -7381,12 +7477,112 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	    has_storage_writes;
 	const bool ds_bvh_dependency = DemonsLightingMemoryPolicy::NeedsBvhProducerBarrier(
 	    DemonsBvhSrtCoherence(), program.info.bvh);
-	if (has_storage_writes || ds_bvh_dependency) {
+	CommandBuffer::ComputeHazardAccess cs_access {};
+	{
+		const bool uses_bda_table =
+		    program.bindings.descriptor_counts[static_cast<size_t>(
+		        ShaderRecompiler::IR::DescriptorBindingKind::BdaPagetable)] != 0u;
+		if (program.info.uses_dma || uses_bda_table || !bindings.bindless_heaps.empty() || ds_bvh_dependency) {
+			cs_access.unbounded_read = true;
+		}
+		if (program.info.bda_writes || program.has_address_writes ||
+		    bindings.shared_memory.buffer != nullptr || bindings.gds.buffer != nullptr ||
+		    !bindings.bindless_heaps.empty() || ds_bvh_dependency) {
+			cs_access.unbounded_write = true;
+		}
+		for (size_t i = 0; i < program.info.buffers.size(); ++i) {
+			const auto& res = program.info.buffers[i];
+			const auto  idx = res.descriptor_index;
+			if (idx == UINT32_MAX || idx >= bindings.buffer_sources.size()) {
+				if (res.written) cs_access.unbounded_write = true;
+				else if (idx != UINT32_MAX && res.read) cs_access.unbounded_read = true;
+				continue;
+			}
+			const auto& src = bindings.buffer_sources[idx];
+			if (src.size == 0u) {
+				const auto& ind_resources = *input_info.stage.resources;
+				if (res.written && i < ind_resources.buffers.size() && ind_resources.buffers[i].dword_count >= 4u) {
+					const auto desc = DecodeNativeDescriptor<ShaderBufferResource>(ind_resources.buffers[i]);
+					if (desc.Base48() != 0u && desc.NumRecords() != 0u) cs_access.unbounded_write = true;
+				}
+				continue;
+			}
+			uint64_t folded = 0;
+			if (!Kernel::AddressFold::FoldSpan(src.address, src.size, &folded) ||
+			    folded > UINT64_MAX - src.size) {
+				if (res.written) cs_access.unbounded_write = true;
+				else cs_access.unbounded_read = true;
+				continue;
+			}
+			const uint64_t rb = folded & ~uint64_t {3};
+			const uint64_t re = (folded + src.size + 3u) & ~uint64_t {3};
+			if (res.written) {
+				cs_access.AddWriteRange(rb, re);
+				if (res.read || res.atomic) cs_access.AddReadRange(rb, re);
+			} else {
+				cs_access.AddReadRange(rb, re);
+			}
+		}
+		for (size_t i = 0; i < program.info.images.size(); ++i) {
+			const auto& img = program.info.images[i];
+			if (img.bindless) {
+				cs_access.unbounded_read = true;
+				if (img.written) cs_access.unbounded_write = true;
+				continue;
+			}
+			if (i >= bindings.images.size() || !bindings.images[i].image_id) continue;
+			const auto& b   = bindings.images[i];
+			const auto  iid = static_cast<uint32_t>(b.image_id.index);
+			uint64_t    ib  = 0;
+			uint64_t    ie  = 0;
+			const bool  has_span = b.desc.info.data.size != 0u &&
+			                       Kernel::AddressFold::FoldSpan(b.desc.info.data.address, b.desc.info.data.size, &ib) &&
+			                       ib <= UINT64_MAX - b.desc.info.data.size;
+			if (has_span) {
+				ie = (ib + b.desc.info.data.size + 3u) & ~uint64_t {3};
+				ib &= ~uint64_t {3};
+			}
+			if (img.written) {
+				cs_access.AddWriteImage(iid);
+				if (has_span) cs_access.AddWriteRange(ib, ie);
+				if (img.read) {
+					cs_access.AddReadImage(iid);
+					if (has_span) cs_access.AddReadRange(ib, ie);
+				}
+			} else {
+				cs_access.AddReadImage(iid);
+				if (has_span) cs_access.AddReadRange(ib, ie);
+			}
+		}
+	}
+	const bool can_coalesce = !ds_bvh_dependency && !program.info.bda_writes &&
+	                          !program.has_address_writes && !descriptor_dispatch.buffer;
+	bool       coalesced_with_prior = false;
+	if (buffer.HasPendingComputeBarrier()) {
+		if (!can_coalesce || (has_storage_writes && !buffer.ComputePreBarrierDone()) ||
+		    buffer.HasComputeHazard(cs_access)) {
+			buffer.FlushPendingComputeBarrier();
+		} else {
+			coalesced_with_prior = true;
+			GpuPipeline::g_cs_barriers_skipped.fetch_add(1u, std::memory_order_relaxed);
+		}
+	}
+	const bool prior_drained =
+	    coalesced_with_prior || buffer.ComputeBarrierJustEmitted() || buffer.IndirectFixupJustEmitted();
+	auto       vk_buffer        = buffer.ComputeHandle();
+	const bool need_pre_barrier = !coalesced_with_prior &&
+	                              ((has_storage_writes && !prior_drained) || ds_bvh_dependency);
+	if (need_pre_barrier) {
 		// A host fence used to serialize every dispatch. Preserve its read-before-write ordering
 		// while allowing the queue to execute asynchronously.
 		ShaderWriteHazardBarrier(vk_buffer,
 		    ds_bvh_dependency ? vk::PipelineStageFlagBits::eAllCommands
 		                      : vk::PipelineStageFlagBits::eComputeShader);
+		buffer.NoteComputePreBarrierDone();
+		if (ds_bvh_dependency) buffer.NoteComputeIndirectDrained();
+	} else if (prior_drained) {
+		buffer.NoteComputePreBarrierDone();
+		if (!coalesced_with_prior) buffer.NoteComputeIndirectDrained();
 	}
 	if (Config::GraphicsDebugDumpEnabled()) {
 		const auto sampled_images = std::count_if(
@@ -7456,17 +7652,24 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
         p8_hzb_use=DemonsP8Reference::MarkUse(vk_buffer,std::move(p8_use));
 		const ScopedDebugLabel label(vk_buffer, "cs", program.shader_hash);
 		// A packed program runs group_pack guest groups along X per host group (x is even).
-		const uint32_t host_x = thread_group_x / std::max(program.info.group_pack, 1u);
+		uint32_t host_x = thread_group_x / std::max(program.info.group_pack, 1u);
+		uint32_t host_y = thread_group_y;
+		if (!descriptor_dispatch.buffer && program.info.group_pack <= 1u &&
+		    input_info.half_rate_tiles == HalfRateTiles::kVariantHalf &&
+		    program.shader_hash == HalfRateTiles::kDsSunShadowHash) {
+			host_x = (thread_group_x + 1u) >> 1u;
+			host_y = (thread_group_y + 1u) >> 1u;
+		}
 		if (buffer.CrashCaptureEnabled()) {
 			buffer.RecordCrashOp({submit_id, program.shader_hash, 0, 0,
 			    descriptor_dispatch.buffer ? AstroCrashEvidence::Kind::DispatchIndirect : AstroCrashEvidence::Kind::Dispatch,
-			    host_x, thread_group_y, thread_group_z, descriptor_dispatch.buffer ? 1u : 0u});
+			    host_x, host_y, thread_group_z, descriptor_dispatch.buffer ? 1u : 0u});
 		}
 		if (descriptor_dispatch.buffer) {
 			vk_buffer.dispatchIndirect(descriptor_dispatch.buffer, descriptor_dispatch.offset);
 		} else {
 			RecordGuestDispatch(vk_buffer, ComputeGroupLimits(m_context.GetGraphics()),
-			                    {host_x, thread_group_y, thread_group_z}, program, pipeline);
+			                    {host_x, host_y, thread_group_z}, program, pipeline);
 		}
 	}
 	Common::PerfStats::Count(Common::PerfStats::Counter::Dispatches);
@@ -7556,10 +7759,138 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
     }
     if(exact_small_producer && !use_thread_dimensions)
         ArmDsExactSamplerProducer(m_context,bindings,input_info,thread_group_x,thread_group_y,thread_group_z);
+    // Mirror 0xa5cc266154146c2e (24-word constant-dword buffer fill: dst_buf[flat[7] + tid] = flat[8]
+    // for tid < flat[6]) into LargeCopyTable with period=1, so downstream SRT readers like
+    // 0xceac491949d3099c (0x2fb17ff00) read the filled value directly with zero GPU stall!
+    if (program.shader_hash == 0xa5cc266154146c2eull && !use_thread_dimensions &&
+        (mode & ~0x2018u) == 0x41u && thread_group_y == 1u && thread_group_z == 1u &&
+        input_info.threads_num[0] == 64u && input_info.threads_num[1] == 1u &&
+        input_info.threads_num[2] == 1u && resources.flattened_srt.size() >= 9u &&
+        resources.buffers.size() == 1u && resources.buffers[0].dword_count >= 4u) {
+        const auto     desc    = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[0]);
+        const uint32_t num_rec = desc.NumRecords();
+        const uint64_t base48  = desc.Base48();
+        const uint32_t count   = resources.flattened_srt[6];
+        const uint32_t dst_off = resources.flattened_srt[7];
+        const uint32_t fill_v  = resources.flattened_srt[8];
+        const uint64_t invocs  = uint64_t {thread_group_x} * 64u;
+        const uint64_t n_exec  = std::min<uint64_t>(count, invocs);
+        if (base48 != 0u && desc.Stride() == 4u && !desc.SwizzleEnabled() &&
+            desc.IndexStride() == 0u && !desc.AddTid() && desc.OutOfBounds() <= 1u &&
+            n_exec > 0u && dst_off < num_rec) {
+            const uint64_t actual = std::min<uint64_t>(n_exec, uint64_t {num_rec} - dst_off);
+            if (actual > 0u && actual <= 0x1000000u &&
+                uint64_t {dst_off} * 4u <= UINT64_MAX - base48) {
+                uint64_t dst_f = 0;
+                if (Kernel::AddressFold::FoldSpan(base48 + uint64_t {dst_off} * 4u, actual * 4u, &dst_f)) {
+                    (void)m_context.GetBufferCache().ArmLargeExactCopy(
+                        0u, dst_f, 1u, static_cast<uint32_t>(actual), static_cast<uint32_t>(actual), 1u,
+                        ufc_recorded_tick, std::span<const uint32_t>(&fill_v, 1u));
+                }
+            }
+        }
+    }
+    if (program.shader_hash == ExactSmallProducer::Shader && thread_group_y == 1u && thread_group_z == 1u) {
+        const auto& ud = bindings.runtime->resources->user_data;
+        if (ud.size() == 12u && ud[2] >= 1u && ud[6] >= 1u &&
+            (ud[1] >> 16u) == 4u && (ud[5] >> 16u) == 4u && (ud[9] >> 16u) == 16u &&
+            ud[3] == 0x00014004u && ud[7] == 0x00014004u && ud[11] == 0x0004dfacu && ud[10] == 1u) {
+            const uint64_t src_raw = (uint64_t {ud[1] & 0xffffu} << 32u) | ud[0];
+            const uint64_t dst_raw = (uint64_t {ud[5] & 0xffffu} << 32u) | ud[4];
+            const uint64_t par_raw = (uint64_t {ud[9] & 0xffffu} << 32u) | ud[8];
+            uint64_t src_f = 0, dst_f = 0, par_f = 0;
+            const uint64_t src_desc_bytes = uint64_t {ud[2]} * 4u;
+            const uint64_t dst_desc_bytes = uint64_t {ud[6]} * 4u;
+            if (Kernel::AddressFold::FoldSpan(src_raw, src_desc_bytes, &src_f) &&
+                Kernel::AddressFold::FoldSpan(dst_raw, dst_desc_bytes, &dst_f) &&
+                Kernel::AddressFold::FoldSpan(par_raw, 16u, &par_f)) {
+                const bool exact_small_owned =
+                    ud[2] == ud[6] && (ud[2] == 180u || ud[2] == 796u);
+                if (!exact_small_owned) {
+                    auto& bcache = m_context.GetBufferCache();
+                    // Locate the bound host buffer slots for src (role 0) and params (role 2)
+                    // so small copies snapshot directly from the immutable upload stream.
+                    uint32_t src_slot = UINT32_MAX, par_slot = UINT32_MAX;
+                    uint32_t src_adj  = 0, par_adj = 0;
+                    const auto base = program.bindings.memory_offset_dword;
+                    if (program.info.buffers.size() == 3u && base < bindings.shader_data.size()) {
+                        for (size_t i = 0; i < 3u; ++i) {
+                            const auto& res  = program.info.buffers[i];
+                            const auto  slot = res.descriptor_index;
+                            if (slot >= bindings.buffer_sources.size() || slot >= bindings.buffers.size() ||
+                                res.chunk_bytes != 0u || slot / 4u >= bindings.shader_data.size() - base) {
+                                continue;
+                            }
+                            const auto& bound = bindings.buffer_sources[slot];
+                            const uint32_t adj = (bindings.shader_data[base + slot / 4u] >> ((slot % 4u) * 8u)) & 255u;
+                            if (!res.written && bound.address == src_f && bound.size == src_desc_bytes &&
+                                src_slot == UINT32_MAX) {
+                                src_slot = slot;
+                                src_adj  = adj;
+                            } else if (!res.written && bound.address == par_f && bound.size == 16u &&
+                                       par_slot == UINT32_MAX) {
+                                par_slot = slot;
+                                par_adj  = adj;
+                            }
+                        }
+                    }
+                    std::array<uint32_t, 4> pwords {};
+                    bool p_ok = par_slot != UINT32_MAX &&
+                                bcache.CopyExactProducerInput(par_f, 16u, bindings.buffers[par_slot],
+                                                              par_adj, pwords);
+                    if (!p_ok) {
+                        p_ok = !bcache.HasGpuDirtyBytes(par_f, 16u) &&
+                               !m_context.GetTextureCache().HasCachedImageOverlap(par_f, 16u) &&
+                               LibKernel::Memory::TryReadBacking(par_f, pwords.data(), sizeof(pwords));
+                    }
+                    if (p_ok && pwords[0] >= 1u && pwords[1] >= 1u) {
+                        const uint32_t needed_src = std::min(pwords[0], pwords[1]);
+                        std::array<uint32_t, 256> small_snap {};
+                        std::span<const uint32_t> snap_span {};
+                        if (needed_src <= small_snap.size() && needed_src <= ud[2] &&
+                            src_slot != UINT32_MAX &&
+                            bcache.CopyExactProducerInput(
+                                src_f, uint64_t {needed_src} * 4u, bindings.buffers[src_slot], src_adj,
+                                std::span(small_snap).first(needed_src))) {
+                            snap_span = std::span(small_snap).first(needed_src);
+                        }
+                        const bool armed = bcache.ArmLargeExactCopy(src_f, dst_f, ud[2], ud[6], pwords[0], pwords[1],
+                                                                    ufc_recorded_tick, snap_span);
+                        if (!armed && src_slot != UINT32_MAX && pwords[1] >= 1u) {
+                            const uint64_t dst_span = uint64_t {pwords[0]} * 4u;
+                            for (const uint64_t hot : {0x20ec7ff70ull, 0x2fb17ff00ull}) {
+                                if (hot >= dst_f && dst_span >= 4u && hot - dst_f <= dst_span - 4u &&
+                                    ((hot - dst_f) & 3u) == 0u) {
+                                    const uint32_t dst_idx = static_cast<uint32_t>((hot - dst_f) / 4u);
+                                    const uint32_t src_idx = dst_idx % pwords[1];
+                                    uint32_t word0 = 0;
+                                    if (src_idx < ud[2] &&
+                                        bcache.CopyExactProducerInput(
+                                            src_f + uint64_t {src_idx} * 4u, 4u, bindings.buffers[src_slot],
+                                            src_adj + src_idx * 4u, std::span<uint32_t>(&word0, 1u))) {
+                                        (void)bcache.ArmLargeExactCopy(
+                                            src_f + uint64_t {src_idx} * 4u, hot, 1u, 1u, 1u, 1u,
+                                            ufc_recorded_tick, std::span<const uint32_t>(&word0, 1u));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
 	// Record the shader barriers and diagnostics before the BDA settle submits the
 	// current command buffer; the Vulkan handle is no longer recordable after Wait.
-	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	if (!can_coalesce || !buffer.DeferComputeAccessBarrier(cs_access)) {
+		buffer.ClearPendingComputeBarrier();
+		ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+		GpuPipeline::g_cs_barriers_emitted.fetch_add(1u, std::memory_order_relaxed);
+		if (prior_drained || need_pre_barrier) {
+			buffer.NoteComputeAccessBarrier();
+		}
+	}
     EndDsV4Relight(m_context,bindings,vk_buffer,std::move(relight_v4));
     EndDsV4Light(m_context,bindings,vk_buffer,std::move(v4_trace),p8_hzb_use);
     EndDsClusterCapture(m_context,bindings,std::move(cluster_trace),p8_hzb_use);
@@ -7709,25 +8040,36 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	if (cs_regs.cs_regs.data_addr == 0) {
 		return;
 	}
+	auto* const prepared = GpuPipeline::g_back_prepared_compute;
+	GpuPipeline::g_back_prepared_compute = nullptr;
 	ShaderComputeInputInfo input_info {};
-	input_info.async_compute = async_compute;
-	input_info.indirect_args_address = args_addr;
-	input_info.bvh_live              = LiveBvhOptions();
-	input_info.lane_branch_live      = LiveLaneBranches();
-	input_info.dead_lane_live        = LiveDeadLane();
-	input_info.rt_half_live          = RtHalfFor(LiveRtHalf(), m_context.GetBufferCache().RetraceBuffer() != nullptr);
-	input_info.rt_fill_live          = LiveRtFill();
-	if ((input_info.rt_half_live == 3u || (input_info.rt_half_live == 0u && HalfRateTiles::EnvMode() == HalfRateTiles::kModeAdaptive)) &&
-	    input_info.rt_fill_live == HalfRateTiles::kFillRetracePass) {
-		input_info.rt_fill_live = HalfRateTiles::kFillNearest4; // that code marks pass 2 of rt_half=2
+	ShaderComputeInputInfo pass2_input {};
+	ShaderProgram          compute_program {};
+	if (prepared != nullptr) {
+		if (prepared->omitted_empty) return;
+		input_info      = std::move(prepared->input_info);
+		compute_program = prepared->program;
+	} else {
+		input_info.async_compute         = async_compute;
+		input_info.indirect_args_address = args_addr;
+		input_info.bvh_live              = LiveBvhOptions();
+		input_info.lane_branch_live      = LiveLaneBranches();
+		input_info.dead_lane_live        = LiveDeadLane();
+		input_info.rt_half_live          = RtHalfFor(LiveRtHalf(), m_context.GetBufferCache().RetraceBuffer() != nullptr);
+		input_info.rt_fill_live          = LiveRtFill();
+		if ((input_info.rt_half_live == 3u ||
+		     (input_info.rt_half_live == 0u && HalfRateTiles::EnvMode() == HalfRateTiles::kModeAdaptive)) &&
+		    input_info.rt_fill_live == HalfRateTiles::kFillRetracePass) {
+			input_info.rt_fill_live = HalfRateTiles::kFillNearest4; // that code marks pass 2 of rt_half=2
+		}
+		pass2_input = input_info; // rt_half=2 pass 2 starts from the same inputs
+		PipelineProbe::BeginItem();
+		bool omitted_empty = false;
+		compute_program = m_context.GetPipelineCache().GetComputeProgram(
+		    cs_regs, buffer.GetRegisters().GetShaderRegisters(), input_info, &omitted_empty);
+		if (omitted_empty) return;
+		NoteComputeItem(input_info);
 	}
-	const auto pass2_input = input_info; // rt_half=2 pass 2 starts from the same inputs
-	PipelineProbe::BeginItem();
-	bool omitted_empty = false;
-	const auto compute_program = m_context.GetPipelineCache().GetComputeProgram(
-	    cs_regs, buffer.GetRegisters().GetShaderRegisters(), input_info, &omitted_empty);
-	if (omitted_empty) return;
-	NoteComputeItem(input_info);
 	const PipelineProbe::ScopedRecordPhase record_phase;
 	LogHotSrtProducer(input_info,m_context.GetCommandScheduler().CurrentTick(),submit_id,args_addr,cpu_args,
 	    args.x,args.y,args.z);
@@ -7740,7 +8082,9 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	auto* const retrace = m_context.GetBufferCache().RetraceBuffer();
 	const bool  two_pass = retrace != nullptr && !HalfRateTiles::LoopDiagnostic() &&
 	                      input_info.half_rate_tiles == HalfRateTiles::kVariantAdaptive;
-	if (two_pass) {
+	const bool  ds_lighting_two_pass = two_pass && input_info.stage.program != nullptr &&
+	                                   HalfRateTiles::IsDsLighting(input_info.stage.program->shader_hash);
+	if (two_pass && !ds_lighting_two_pass) {
 		const std::array<uint32_t, 4> start {0u, 1u, 1u, 0u};
 		buffer.Handle().updateBuffer(retrace->Handle(), 0, sizeof(start), start.data());
 		vk::MemoryBarrier reset {};
@@ -7971,7 +8315,27 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	}
 	vk::Buffer indirect_buffer = args_buffer->Handle();
 	uint64_t   indirect_offset = args_offset;
-	if (!cpu_args && IndirectDispatchClampEnabled()) {
+	if (ds_lighting_two_pass) {
+		if (split_on_cpu) {
+			const std::array<uint32_t, 4> head {0u, 1u, 1u, args.x};
+			const std::array<uint32_t, 4> pack {(args.x + 3u) >> 2u, args.y, args.z, 0u};
+			buffer.Handle().updateBuffer(retrace->Handle(), 0, sizeof(head), head.data());
+			buffer.Handle().updateBuffer(retrace->Handle(), HalfRateTiles::kDsPackArgsWord * 4u, sizeof(pack), pack.data());
+			vk::MemoryBarrier reset {};
+			reset.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+			reset.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead | vk::AccessFlagBits::eShaderRead |
+			                      vk::AccessFlagBits::eShaderWrite;
+			buffer.Handle().pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+			                                vk::PipelineStageFlagBits::eDrawIndirect | vk::PipelineStageFlagBits::eComputeShader,
+			                                {}, 1, &reset, 0, nullptr, 0, nullptr);
+		} else {
+			GetIndirectDrawFixup().RecordDsHalfRatePack(
+			    buffer, args_buffer->BufferDeviceAddress() + args_offset, *retrace,
+			    HalfRateTiles::kDsPackArgsWord);
+		}
+		indirect_buffer = retrace->Handle();
+		indirect_offset = HalfRateTiles::kDsPackArgsWord * 4u;
+	} else if (!cpu_args && IndirectDispatchClampEnabled()) {
 		// Recorded before the guest bindings: the fix-up binds its own pipeline and push data.
 		const auto clamped = GetIndirectDrawFixup().RecordDispatchClamp(
 		    buffer, args_buffer->BufferDeviceAddress() + args_offset, limits, args_addr,
@@ -8008,7 +8372,6 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	    split_on_cpu ? vk::Buffer{} : indirect_buffer, indirect_offset);
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
-	const auto vk_buffer = buffer.Handle();
 	const bool has_storage_writes = bindings.shared_memory.buffer != nullptr ||
 	    HasShaderBufferWrites(input_info.stage) ||
 	    std::any_of(program.info.images.begin(), program.info.images.end(), [](const auto& image) {
@@ -8017,26 +8380,141 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	    });
 	const bool ds_bvh_dependency = DemonsLightingMemoryPolicy::NeedsBvhProducerBarrier(
 	    DemonsBvhSrtCoherence(), program.info.bvh);
-	if (has_storage_writes || ds_bvh_dependency) {
+	const bool uses_indirect_cmd = !(split_on_cpu && !ds_lighting_two_pass);
+	CommandBuffer::ComputeHazardAccess cs_access {};
+	{
+		const bool uses_bda_table =
+		    program.bindings.descriptor_counts[static_cast<size_t>(
+		        ShaderRecompiler::IR::DescriptorBindingKind::BdaPagetable)] != 0u;
+		if (program.info.uses_dma || uses_bda_table || !bindings.bindless_heaps.empty() || ds_bvh_dependency) {
+			cs_access.unbounded_read = true;
+		}
+		if (program.info.bda_writes || program.has_address_writes ||
+		    bindings.shared_memory.buffer != nullptr || bindings.gds.buffer != nullptr ||
+		    !bindings.bindless_heaps.empty() || ds_bvh_dependency) {
+			cs_access.unbounded_write = true;
+		}
+		if (uses_indirect_cmd) {
+			uint64_t af = 0;
+			if (Kernel::AddressFold::FoldSpan(args_addr, 12u, &af) && af <= UINT64_MAX - 12u) {
+				cs_access.AddReadRange(af & ~uint64_t {3}, (af + 12u + 3u) & ~uint64_t {3});
+			} else {
+				cs_access.unbounded_read = true;
+			}
+		}
+		for (size_t i = 0; i < program.info.buffers.size(); ++i) {
+			const auto& res = program.info.buffers[i];
+			const auto  idx = res.descriptor_index;
+			if (idx == UINT32_MAX || idx >= bindings.buffer_sources.size()) {
+				if (res.written) cs_access.unbounded_write = true;
+				else if (idx != UINT32_MAX && res.read) cs_access.unbounded_read = true;
+				continue;
+			}
+			const auto& src = bindings.buffer_sources[idx];
+			if (src.size == 0u) {
+				const auto& ind_resources = *input_info.stage.resources;
+				if (res.written && i < ind_resources.buffers.size() && ind_resources.buffers[i].dword_count >= 4u) {
+					const auto desc = DecodeNativeDescriptor<ShaderBufferResource>(ind_resources.buffers[i]);
+					if (desc.Base48() != 0u && desc.NumRecords() != 0u) cs_access.unbounded_write = true;
+				}
+				continue;
+			}
+			uint64_t folded = 0;
+			if (!Kernel::AddressFold::FoldSpan(src.address, src.size, &folded) ||
+			    folded > UINT64_MAX - src.size) {
+				if (res.written) cs_access.unbounded_write = true;
+				else cs_access.unbounded_read = true;
+				continue;
+			}
+			const uint64_t rb = folded & ~uint64_t {3};
+			const uint64_t re = (folded + src.size + 3u) & ~uint64_t {3};
+			if (res.written) {
+				cs_access.AddWriteRange(rb, re);
+				if (res.read || res.atomic) cs_access.AddReadRange(rb, re);
+			} else {
+				cs_access.AddReadRange(rb, re);
+			}
+		}
+		for (size_t i = 0; i < program.info.images.size(); ++i) {
+			const auto& img = program.info.images[i];
+			if (img.bindless) {
+				cs_access.unbounded_read = true;
+				if (img.written) cs_access.unbounded_write = true;
+				continue;
+			}
+			if (i >= bindings.images.size() || !bindings.images[i].image_id) continue;
+			const auto& b   = bindings.images[i];
+			const auto  iid = static_cast<uint32_t>(b.image_id.index);
+			uint64_t    ib  = 0;
+			uint64_t    ie  = 0;
+			const bool  has_span = b.desc.info.data.size != 0u &&
+			                       Kernel::AddressFold::FoldSpan(b.desc.info.data.address, b.desc.info.data.size, &ib) &&
+			                       ib <= UINT64_MAX - b.desc.info.data.size;
+			if (has_span) {
+				ie = (ib + b.desc.info.data.size + 3u) & ~uint64_t {3};
+				ib &= ~uint64_t {3};
+			}
+			if (img.written) {
+				cs_access.AddWriteImage(iid);
+				if (has_span) cs_access.AddWriteRange(ib, ie);
+				if (img.read) {
+					cs_access.AddReadImage(iid);
+					if (has_span) cs_access.AddReadRange(ib, ie);
+				}
+			} else {
+				cs_access.AddReadImage(iid);
+				if (has_span) cs_access.AddReadRange(ib, ie);
+			}
+		}
+	}
+	const bool can_coalesce = !ds_bvh_dependency && !program.info.bda_writes &&
+	                          !program.has_address_writes && !light_math_sample;
+	bool       coalesced_with_prior = false;
+	if (buffer.HasPendingComputeBarrier()) {
+		if (!can_coalesce ||
+		    ((has_storage_writes || uses_indirect_cmd) && !buffer.ComputePreBarrierDone()) ||
+		    buffer.HasComputeHazard(cs_access)) {
+			buffer.FlushPendingComputeBarrier();
+		} else {
+			coalesced_with_prior = true;
+			GpuPipeline::g_cs_barriers_skipped.fetch_add(1u, std::memory_order_relaxed);
+		}
+	}
+	const bool prior_drained =
+	    coalesced_with_prior || buffer.ComputeBarrierJustEmitted() || buffer.IndirectFixupJustEmitted();
+	const auto vk_buffer = buffer.ComputeHandle();
+	const bool need_pre_barrier = !coalesced_with_prior &&
+	                              ((has_storage_writes && !prior_drained) || ds_bvh_dependency);
+	if (need_pre_barrier) {
 		ShaderWriteHazardBarrier(vk_buffer,
 		    ds_bvh_dependency ? vk::PipelineStageFlagBits::eAllCommands
 		                      : vk::PipelineStageFlagBits::eComputeShader);
+		buffer.NoteComputePreBarrierDone();
+		if (ds_bvh_dependency) buffer.NoteComputeIndirectDrained();
+	} else if (prior_drained) {
+		buffer.NoteComputePreBarrierDone();
+		if (!coalesced_with_prior) buffer.NoteComputeIndirectDrained();
 	}
-	vk::MemoryBarrier barrier {};
-	barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite;
-	// The source may be a GPU-written color/depth attachment published
-	// through the overlapping image/buffer cache. Exclude UFC6 and other
-	// titles from this stronger dependency.
-	if (ds_gpu_zero_indirect) {
-		barrier.srcAccessMask |= vk::AccessFlagBits::eColorAttachmentWrite |
-		                         vk::AccessFlagBits::eDepthStencilAttachmentWrite;
+	const bool indirect_drained =
+	    buffer.ComputeIndirectDrained() || buffer.ComputeBarrierJustEmitted() || buffer.IndirectFixupJustEmitted();
+	if (uses_indirect_cmd && !indirect_drained) {
+		vk::MemoryBarrier barrier {};
+		barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite;
+		// The source may be a GPU-written color/depth attachment published
+		// through the overlapping image/buffer cache. Exclude UFC6 and other
+		// titles from this stronger dependency.
+		if (ds_gpu_zero_indirect) {
+			barrier.srcAccessMask |= vk::AccessFlagBits::eColorAttachmentWrite |
+			                         vk::AccessFlagBits::eDepthStencilAttachmentWrite;
+		}
+		barrier.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead;
+		vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eAllGraphics |
+		                              vk::PipelineStageFlagBits::eComputeShader |
+		                              vk::PipelineStageFlagBits::eTransfer,
+		                          vk::PipelineStageFlagBits::eDrawIndirect, {},
+		                          1, &barrier, 0, nullptr, 0, nullptr);
+		buffer.NoteComputeIndirectDrained();
 	}
-	barrier.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead;
-	vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eAllGraphics |
-	                              vk::PipelineStageFlagBits::eComputeShader |
-	                              vk::PipelineStageFlagBits::eTransfer,
-	                          vk::PipelineStageFlagBits::eDrawIndirect, {},
-	                          1, &barrier, 0, nullptr, 0, nullptr);
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	buffer.MarkGpu("misc");
 	{
@@ -8048,7 +8526,7 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 			    split_on_cpu ? args.x : 0u, split_on_cpu ? args.y : 0u, split_on_cpu ? args.z : 0u,
 			    split_on_cpu ? 2u : 0u});
 		}
-		if (split_on_cpu) {
+		if (split_on_cpu && !ds_lighting_two_pass) {
 			RecordGuestDispatch(vk_buffer, limits, {args.x, args.y, args.z}, program, pipeline);
 		} else {
 			vk_buffer.dispatchIndirect(indirect_buffer, indirect_offset);
@@ -8060,7 +8538,14 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	buffer.MarkGpu("cs-indirect", program.shader_hash);
 	RetagDsRecordedComputeWrites(m_context, bindings, ds_preparation_tick);
 	RememberDsBufferProducers(m_context, bindings, true, submit_id);
-	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	if (!can_coalesce || !buffer.DeferComputeAccessBarrier(cs_access)) {
+		buffer.ClearPendingComputeBarrier();
+		ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+		GpuPipeline::g_cs_barriers_emitted.fetch_add(1u, std::memory_order_relaxed);
+		if (prior_drained || need_pre_barrier) {
+			buffer.NoteComputeAccessBarrier();
+		}
+	}
 	if (light_math_sample) {
 		vk::MemoryBarrier host_read {};
 		host_read.srcAccessMask = vk::AccessFlagBits::eShaderWrite;
@@ -8087,7 +8572,7 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	CaptureDsProbeSourceWrite(m_context, bindings, submit_id, {args.x, args.y, args.z},
 	                         split_on_cpu ? vk::Buffer {} : indirect_buffer, indirect_offset);
 	if (DemonsPcDppPolicy::CaptureProducer(DsTraceEnabled(), program.shader_hash) &&
-	    Config::GetShaderDumpFolder().filename() == "ds-lighting-dumps") {
+	    Config::IsDsLightingDump()) {
 		std::array<uint32_t, 3> ray_groups {args.x, args.y, args.z};
 		const bool ray_valid = split_on_cpu ||
 		    ReadDsGpuWords(m_context, indirect_buffer, indirect_offset, ray_groups);

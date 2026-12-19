@@ -51,7 +51,15 @@ std::array<std::atomic<uint64_t>, 256> g_pm4_opcode_samples {};
 std::array<AtomicWaitValue, 256> g_cpu_by_opcode {};
 AtomicWaitValue g_ds76_cpu{};
 std::atomic<uint64_t> g_ds76_wall{};
-thread_local int g_download_reader = -1;
+struct DownloadReaderTag {};
+inline int& DownloadReaderSlot() noexcept {
+    static int pm4_val = -1;
+    if (Common::FastTls::IsPm4Thread()) [[likely]] {
+        return pm4_val;
+    }
+    thread_local int fallback = -1;
+    return fallback;
+}
 std::array<AtomicWaitValue, 259> g_downloads_by_opcode {};
 std::array<AtomicWaitValue,259> g_read_faults_by_reader {},g_write_faults_by_reader {};
 std::array<AtomicWaitValue, static_cast<size_t>(DownloadOrigin::Count)> g_indirect_download_origins {};
@@ -117,7 +125,10 @@ struct SampleState {
     uint64_t cpu_entered = 0;
     std::array<uint64_t, StageCount> cpu_elapsed {};
 };
-thread_local SampleState sample;
+struct SampleStateTag {};
+inline SampleState& SampleSlot() noexcept {
+    return Common::FastTls::Slot<SampleState, SampleStateTag>::Get();
+}
 std::array<std::atomic<uint64_t>, StageCount> stage_totals {};
 std::array<std::atomic<uint64_t>, StageCount> stage_cpu_totals {};
 std::atomic<uint64_t> stage_cpu_samples {};
@@ -126,68 +137,74 @@ std::atomic<uint64_t> sampled_packets{}, sampled_cpu{}, gpu_samples{}, gpu_ns{},
 }
 
 Stage SwitchStage(Stage next) {
+    auto& s = SampleSlot();
     const auto now = NowNs();
-    const Stage previous = sample.stage;
-    sample.elapsed[static_cast<size_t>(previous)] += now - sample.entered;
-    sample.entered = now;
-    if (sample.cpu_entered != 0) {
+    const Stage previous = s.stage;
+    s.elapsed[static_cast<size_t>(previous)] += now - s.entered;
+    s.entered = now;
+    if (s.cpu_entered != 0) {
         const auto cpu = ThreadCpuNs();
-        if (cpu >= sample.cpu_entered)
-            sample.cpu_elapsed[static_cast<size_t>(previous)] += cpu - sample.cpu_entered;
-        sample.cpu_entered = cpu;
+        if (cpu >= s.cpu_entered)
+            s.cpu_elapsed[static_cast<size_t>(previous)] += cpu - s.cpu_entered;
+        s.cpu_entered = cpu;
     }
-    sample.stage = next;
+    s.stage = next;
     return previous;
 }
-PacketSample::PacketSample(uint8_t op) : owner(StageCostsEnabled() && !sampling_stages), opcode(op) {
+PacketSample::PacketSample(uint8_t op) : owner(StageCostsEnabled() && !SamplingStagesSlot()), opcode(op) {
     if (!owner) return;
-    sample.elapsed.fill(0);
-    sampled_fast_paths.fill(0);
-    sample.stage = Stage::Other;
-    sample.cpu_start = ThreadCpuNs();
-    sample.cpu_entered = 0;
+    auto& s = SampleSlot();
+    s.elapsed.fill(0);
+    SampledFastPathsSlot().fill(0);
+    s.stage = Stage::Other;
+    s.cpu_start = ThreadCpuNs();
+    s.cpu_entered = 0;
     // Extra CPU clocks only on 1/16 of the existing 1/128 packet samples.
     if (DetailedAttributionEnabled()) {
-        static thread_local uint32_t rng = 0xa3579b69u;
+        struct RngTag {};
+        auto& rng = Common::FastTls::Slot<uint32_t, RngTag>::Get();
+        if (rng == 0u) rng = 0xa3579b69u;
         rng ^= rng << 13u;
         rng ^= rng >> 17u;
         rng ^= rng << 5u;
         if ((rng & 15u) == 0u) {
-            sample.cpu_elapsed.fill(0);
-            sample.cpu_entered = sample.cpu_start;
+            s.cpu_elapsed.fill(0);
+            s.cpu_entered = s.cpu_start;
         }
     }
-    sample.entered = NowNs();
-    sampling_stages = true;
+    s.entered = NowNs();
+    SamplingStagesSlot() = true;
 }
 PacketSample::~PacketSample() {
     if (!owner) return;
+    auto& s = SampleSlot();
     SwitchStage(Stage::Other);
-    sampling_stages = false;
+    SamplingStagesSlot() = false;
     const auto cpu = ThreadCpuNs();
-    if (sample.cpu_start && cpu >= sample.cpu_start) {
-        sampled_cpu.fetch_add(cpu - sample.cpu_start, std::memory_order_relaxed);
+    if (s.cpu_start && cpu >= s.cpu_start) {
+        sampled_cpu.fetch_add(cpu - s.cpu_start, std::memory_order_relaxed);
         if(opcode==0x76u && DsCostsEnabled()) {
             uint64_t wall=0;
-            for(auto ns:sample.elapsed)wall+=ns;
-            g_ds76_cpu.ns.fetch_add(cpu-sample.cpu_start,std::memory_order_relaxed);
+            for(auto ns:s.elapsed)wall+=ns;
+            g_ds76_cpu.ns.fetch_add(cpu-s.cpu_start,std::memory_order_relaxed);
             g_ds76_wall.fetch_add(wall,std::memory_order_relaxed);
             g_ds76_cpu.count.fetch_add(1,std::memory_order_relaxed);
         }
         if (DetailedAttributionEnabled()) {
-            g_cpu_by_opcode[opcode].ns.fetch_add(cpu - sample.cpu_start, std::memory_order_relaxed);
+            g_cpu_by_opcode[opcode].ns.fetch_add(cpu - s.cpu_start, std::memory_order_relaxed);
             g_cpu_by_opcode[opcode].count.fetch_add(1, std::memory_order_relaxed);
         }
     }
-    if (sample.cpu_entered != 0) {
+    if (s.cpu_entered != 0) {
         for (size_t i = 0; i < StageCount; ++i)
-            if (sample.cpu_elapsed[i]) stage_cpu_totals[i].fetch_add(sample.cpu_elapsed[i], std::memory_order_relaxed);
+            if (s.cpu_elapsed[i]) stage_cpu_totals[i].fetch_add(s.cpu_elapsed[i], std::memory_order_relaxed);
         stage_cpu_samples.fetch_add(1, std::memory_order_relaxed);
     }
     for (size_t i = 0; i < StageCount; ++i)
-        if (sample.elapsed[i]) stage_totals[i].fetch_add(sample.elapsed[i], std::memory_order_relaxed);
-    for (size_t i = 0; i < sampled_fast_paths.size(); ++i)
-        if (sampled_fast_paths[i]) fast_path_totals[i].fetch_add(sampled_fast_paths[i], std::memory_order_relaxed);
+        if (s.elapsed[i]) stage_totals[i].fetch_add(s.elapsed[i], std::memory_order_relaxed);
+    auto& fast = SampledFastPathsSlot();
+    for (size_t i = 0; i < fast.size(); ++i)
+        if (fast[i]) fast_path_totals[i].fetch_add(fast[i], std::memory_order_relaxed);
     sampled_packets.fetch_add(1, std::memory_order_relaxed);
 }
 void NoteGpuSample(uint64_t ns) {
@@ -344,14 +361,15 @@ void NoteSrtSlowRead(uint32_t opcode, uint64_t address, uint64_t bytes, uint64_t
     if (free) *free = {shader,address,bytes,exact_writer,page_writer,current_tick,opcode,site,{1,elapsed_ns}};
     else { g_srt_slow_overflow.count++; g_srt_slow_overflow.ns += elapsed_ns; }
 }
-ScopedDownloadReader::ScopedDownloadReader(uint32_t reader) : previous(g_download_reader) {
+ScopedDownloadReader::ScopedDownloadReader(uint32_t reader) : previous(DownloadReaderSlot()) {
     using namespace Common::PerfStats;
-    if (reader == kReaderGuestRead) g_download_reader = 256;
-    else if (reader == kReaderGuestWrite) g_download_reader = 257;
-    else if (reader == kReaderOther) g_download_reader = 258;
-    else g_download_reader = reader & 0xffu;
+    auto& slot = DownloadReaderSlot();
+    if (reader == kReaderGuestRead) slot = 256;
+    else if (reader == kReaderGuestWrite) slot = 257;
+    else if (reader == kReaderOther) slot = 258;
+    else slot = reader & 0xffu;
 }
-ScopedDownloadReader::~ScopedDownloadReader() { g_download_reader = previous; }
+ScopedDownloadReader::~ScopedDownloadReader() { DownloadReaderSlot() = previous; }
 
 void Add(Site site, uint64_t ns) { Add(site, ns, {}); }
 void Add(Site site, uint64_t ns, WaitTag wait) {
@@ -365,7 +383,8 @@ void Add(Site site, uint64_t ns, WaitTag wait) {
         bucket.ns.fetch_add(ns, std::memory_order_relaxed);
         if(family==WaitFamily::Timeline && DownloadAttributionEnabled() &&
            (cause==WaitCause::ReadFault || cause==WaitCause::WriteFault)) {
-            const auto reader=g_download_reader>=0?static_cast<unsigned>(g_download_reader):
+            const int dl_reader = DownloadReaderSlot();
+            const auto reader=dl_reader>=0?static_cast<unsigned>(dl_reader):
                 (Common::PerfStats::CurrentPm4Opcode()&0xffu);
             auto& fault=cause==WaitCause::ReadFault?g_read_faults_by_reader[reader]:
                 g_write_faults_by_reader[reader];
@@ -374,7 +393,8 @@ void Add(Site site, uint64_t ns, WaitTag wait) {
         }
         if (family == WaitFamily::Timeline && cause == WaitCause::Download && DownloadAttributionEnabled()) {
             // Zero includes callers outside PM4 and cases without live opcode context.
-            const auto reader = g_download_reader >= 0 ? static_cast<unsigned>(g_download_reader) :
+            const int dl_reader = DownloadReaderSlot();
+            const auto reader = dl_reader >= 0 ? static_cast<unsigned>(dl_reader) :
                 (Common::PerfStats::CurrentPm4Opcode() & 0xffu);
             auto& source = g_downloads_by_opcode[reader];
             source.count.fetch_add(1, std::memory_order_relaxed);
@@ -385,7 +405,7 @@ void Add(Site site, uint64_t ns, WaitTag wait) {
                 classified.ns.fetch_add(ns, std::memory_order_relaxed);
             }
             if (reader == 0x16u) {
-                auto& origin = g_indirect_download_origins[static_cast<size_t>(download_origin)];
+                auto& origin = g_indirect_download_origins[static_cast<size_t>(DownloadOriginSlot())];
                 origin.count.fetch_add(1, std::memory_order_relaxed);
                 origin.ns.fetch_add(ns, std::memory_order_relaxed);
                 if (wait.current_tick_submit) {
@@ -557,7 +577,9 @@ void NoteFan(bool on) {
 }
 bool SampleDrawPath() {
     if (!Enabled()) return false;
-    static thread_local uint32_t rng = 0xa5b357e1u;
+    struct DrawRngTag {};
+    auto& rng = Common::FastTls::Slot<uint32_t, DrawRngTag>::Get();
+    if (rng == 0u) rng = 0xa5b357e1u;
     rng ^= rng << 13u;
     rng ^= rng >> 17u;
     rng ^= rng << 5u;
@@ -568,7 +590,9 @@ bool SamplePm4Handler() {
     // Repeated PM4 packet sequences bias fixed-every-N sampling.
     // This uniform xorshift makes the same 1/128 decision per packet
     // with no atomics, clocks or allocations on the fast path.
-    static thread_local uint32_t random = 0x82973bd1u;
+    struct Pm4RngTag {};
+    auto& random = Common::FastTls::Slot<uint32_t, Pm4RngTag>::Get();
+    if (random == 0u) random = 0x82973bd1u;
     random ^= random << 13u;
     random ^= random >> 17u;
     random ^= random << 5u;

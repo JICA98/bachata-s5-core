@@ -3,6 +3,7 @@
 
 #include "common/abi.h"
 #include "common/common.h"
+#include "common/fastTls.h"
 #include "common/lruCache.h"
 #include "common/slotVector.h"
 #include "graphics/host_gpu/pageManager.h"
@@ -285,16 +286,28 @@ private:
     UntouchedSrtRegions m_untouched_srt;
 	// Per-thread negative geometry proofs; cache misses and topology edits take m_lock.
 	struct EmptyImagePage { uint64_t page = 0, epoch = 0; };
+	struct EmptyPageHintsTag {};
+	struct EmptyRangeHintsTag {};
 	static EmptyImagePage& EmptyPageHint(uint64_t page) {
-		thread_local EmptyImagePage hints[1024] {};
+		auto& hints = Common::FastTls::Slot<std::array<EmptyImagePage, 1024>, EmptyPageHintsTag>::Get();
 		return hints[(page ^ (page >> 10u)) & 1023u];
 	}
 	static EmptyImageRangeCache& EmptyRangeHints() {
-		thread_local EmptyImageRangeCache hints;
-		return hints;
+		return Common::FastTls::Slot<EmptyImageRangeCache, EmptyRangeHintsTag>::Get();
 	}
 	inline static std::atomic<uint64_t> s_registration_epoch {1};
 	std::atomic<uint64_t> m_image_registration_epoch {s_registration_epoch.fetch_add(1, std::memory_order_relaxed)};
+	struct UniqueOwnerCacheSlot {
+		uint64_t address = 0;
+		uint64_t size    = 0;
+		uint64_t epoch   = 0;
+		ImageId  image {};
+	};
+	static constexpr size_t kUniqueOwnerCacheSize = 4096u;
+	std::array<UniqueOwnerCacheSlot, kUniqueOwnerCacheSize> m_unique_owner_cache {};
+	[[nodiscard]] static constexpr size_t UniqueOwnerCacheIndex(uint64_t address) noexcept {
+		return static_cast<size_t>(((address >> 12u) ^ (address >> 24u)) & (kUniqueOwnerCacheSize - 1u));
+	}
 	void InvalidateEmptyPages() {
 		// The same topology epoch invalidates empty-page and exact-range proofs.
 		m_image_registration_epoch.store(s_registration_epoch.fetch_add(1, std::memory_order_relaxed),

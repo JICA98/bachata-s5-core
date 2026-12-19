@@ -59,6 +59,9 @@ struct ResourceSnapshot {
 	std::vector<DescriptorValue> samplers;
 	std::vector<uint32_t>        flattened_srt;
 	std::shared_ptr<const NativeSrtSnapshot> native_srt;
+	// Front-staged GPU-written SRT leaf words resolved on Back via GPU-to-GPU copy
+	// (avoids synchronous Front->Back drains and GPU readback stalls on live GPU flags).
+	std::vector<NativeSrtWord>   deferred_native_words;
 	std::vector<uint32_t>        user_data;
 	std::vector<std::pair<uint64_t, uint64_t>> specialization_reads;
 	// Only used by direct compute. The original shader runs if this GPU V# matches.

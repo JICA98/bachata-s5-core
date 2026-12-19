@@ -33,6 +33,25 @@ public:
 	KYTY_CLASS_NO_COPY(CommandScheduler);
 
 	void           Begin(HW::Context& registers, HW::UserConfig& user_config, HW::Shader& shaders);
+	// True when the last Begin()/BindFrontRegisters() on Front already bound these register banks.
+	// Safe to read on Front while Back is running because Back never mutates m_front_bound_*.
+	[[nodiscard]] bool FrontBoundTo(const HW::Context& registers,
+	                                const HW::UserConfig& user_config,
+	                                const HW::Shader& shaders) const noexcept {
+		return m_front_bound_registers == &registers &&
+		       m_front_bound_user_config == &user_config &&
+		       m_front_bound_shaders == &shaders;
+	}
+	// Rebinds the live register-bank pointers on Front without draining Back. Safe while Back is
+	// running because Back reads only g_back_register_override inside RegisterSnapshotScope and
+	// checks atomic m_bound for Active(), never reading m_registers/m_user_config/m_shaders.
+	void BindFrontRegisters(HW::Context& registers, HW::UserConfig& user_config,
+	                        HW::Shader& shaders) noexcept {
+		m_command.Bind(registers, user_config, shaders);
+		m_front_bound_registers   = &registers;
+		m_front_bound_user_config = &user_config;
+		m_front_bound_shaders     = &shaders;
+	}
 	void           BeginRendering(const RenderState& state);
 	void           EndRendering(PassEnd reason = PassEnd::Other);
 	// Whether an image barrier may be recorded ahead of the open render pass instead of ending
@@ -81,7 +100,19 @@ public:
 	}
 	[[nodiscard]] static bool InDeferredOperation() noexcept;
 
-	[[nodiscard]] bool Active() const noexcept { return m_command.m_registers != nullptr; }
+	[[nodiscard]] bool Active() const noexcept {
+		return m_command.m_bound.load(std::memory_order_acquire);
+	}
+	[[nodiscard]] bool Recording() const noexcept { return !m_command.IsInvalid(); }
+	[[nodiscard]] bool HasRecordedWork() const noexcept {
+		return !m_command.IsInvalid() &&
+		       (m_command.HasRecordedCommands() || m_work_since_submit != 0u ||
+		        m_deferred_op_tick.load(std::memory_order_acquire) == CurrentTick());
+	}
+	void SetPreSubmitFlush(void (*fn)(void*), void* user) noexcept {
+		m_pre_submit_flush = fn;
+		m_pre_submit_user  = user;
+	}
 	void                           CheckActive() const;
 	CommandBuffer&                 Current();
 	[[nodiscard]] uint64_t         CurrentTick() const noexcept { return m_master.CurrentTick(); }
@@ -191,6 +222,12 @@ private:
 	bool                         m_protect_render_pass = false;
 	bool                         m_inline_wait_submit  = false;
 	uint32_t                     m_work_since_submit    = 0;
+	std::atomic<uint64_t>        m_deferred_op_tick     {0};
+	void                       (*m_pre_submit_flush)(void*) = nullptr;
+	void*                        m_pre_submit_user      = nullptr;
+	const HW::Context*           m_front_bound_registers   = nullptr;
+	const HW::UserConfig*        m_front_bound_user_config = nullptr;
+	const HW::Shader*            m_front_bound_shaders     = nullptr;
 };
 
 } // namespace Libs::Graphics

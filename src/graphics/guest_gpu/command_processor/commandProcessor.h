@@ -8,12 +8,20 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <span>
 #include <vector>
 
 namespace Libs::Graphics {
+
+namespace GpuPipeline {
+template <typename Item>
+struct PipeItemDeleter;
+template <typename Item>
+using PooledItemPtr = std::unique_ptr<Item, PipeItemDeleter<Item>>;
+} // namespace GpuPipeline
 
 bool TestWaitRegMemValue(uint64_t value, uint64_t ref, uint64_t mask, uint32_t func);
 
@@ -71,16 +79,28 @@ public:
 	void ApplyContextStateOperation(ContextStateOperation operation);
 
 	void            BufferInit();
+	void            BufferInitForFront();
 	void            BufferFlush();
+	void            QueueBufferFlush();
 	void            BufferWait();
+	[[nodiscard]] bool IsDrainLite() const noexcept { return m_pipe_on && m_drain_lite && !m_fan_on; }
 	// An end-of-pipe interrupt was queued: submit soon so it is delivered, but batch it with the
 	// rest of the current submission slice (which ends with a flush) unless the oldest pending
 	// interrupt has waited kInterruptFlushNs already. One host submit per interrupt costs about
 	// 0.07 ms on the Qualcomm driver and 0.45 ms on Turnip; guests raise hundreds per frame.
 	void            FlushForInterrupt();
+	[[nodiscard]] bool HasPendingInterruptFlush() const noexcept {
+		return m_interrupt_pending_ns.load(std::memory_order_acquire) != 0;
+	}
+	bool TakePendingInterruptFlush() noexcept {
+		return m_interrupt_pending_ns.exchange(0, std::memory_order_acq_rel) != 0;
+	}
 	HW::Context&    GetCtx() { return m_ctx; }
 	HW::UserConfig& GetUcfg() { return m_ucfg; }
-	HW::Shader&     GetShCtx() { return m_sh_ctx; }
+	HW::Shader&     GetShCtx() {
+		++m_sh_gen;
+		return m_sh_ctx;
+	}
 
 	void SetIndexType(uint32_t index_type_and_size);
 	void SetIndexBaseAddress(uint64_t index_base_addr);
@@ -107,6 +127,11 @@ public:
 	                        uint32_t eop_event_type, uint32_t cache_action, uint32_t event_index,
 	                        uint32_t event_write_source, void* dst_gpu_addr, uint64_t value,
 	                        uint32_t interrupt_selector, uint32_t interrupt_context_id = 0);
+	bool TryQueueReleaseMem(uint32_t cache_policy, uint32_t event_write_dest,
+	                        uint32_t eop_event_type, uint32_t cache_action, uint32_t event_index,
+	                        uint32_t event_write_source, void* dst_gpu_addr, uint64_t value,
+	                        uint32_t interrupt_selector, uint32_t interrupt_context_id,
+	                        bool is_64, bool flush_after, bool interrupt_only);
 	void Flip();
 	void Flip(void* dst_gpu_addr, uint32_t value);
 	void FlipWithInterrupt(uint32_t eop_event_type, uint32_t cache_action, void* dst_gpu_addr,
@@ -170,18 +195,23 @@ private:
 	                                        IndirectDrawRegisters registers, bool indexed,
 	                                        bool ds_split_child = false,
 	                                        const uint32_t* ds_instance_value = nullptr);
+	[[nodiscard]] bool TryQueueIndirectDrawOnGpu(const IndirectDrawArgs& args);
 	// NUM_INSTANCES after a GPU-executed indirect draw: its last record's instance count, read
 	// only when a later draw relies on it.
 	[[nodiscard]] uint32_t NumInstances();
 	CommandScheduler&   GetScheduler() const { return m_renderer.GetCommandScheduler(); }
 	CommandBuffer&      CurrentBuffer() { return GetScheduler().Current(); }
-	void                QueueRecord(Common::UniqueFunction<void, CommandBuffer&>&& record);
-	void                PublishWalkView();
+	template <typename Fn>
+	void QueueRecord(Fn&& record);
+	void PublishWalkView();
 	template <typename Item>
-	std::shared_ptr<Item> MakePipeItem();
+	GpuPipeline::PooledItemPtr<Item> MakePipeItem();
 	bool                m_pipe_on = false; // KYTY_GPU_PIPELINE for the packets being processed
 	bool                m_fan_on  = false; // KYTY_GPU_FAN (implies m_pipe_on): walks fan out to WalkFan workers
 	bool                m_drain_lite = false; // KYTY_DRAIN_LITE: front-only packets skip the drain
+	uint64_t            m_ctx_gen  = 1;
+	uint64_t            m_ucfg_gen = 1;
+	uint64_t            m_sh_gen   = 1;
 
 	RenderContext&   m_renderer;
 	HW::Context      m_ctx;
@@ -208,9 +238,9 @@ private:
 	uint32_t m_ce_count    = 0;
 	bool     m_ce_complete = false;
 
-	static constexpr int64_t kInterruptFlushNs       = 1'000'000;
+	static constexpr int64_t kInterruptFlushNs         = 1'000'000;
 	static constexpr int64_t kInterruptFlushCoalesceNs = 8'000'000; // --submit-coalesce
-	int64_t                  m_interrupt_pending_ns = 0; // first unflushed interrupt, 0 if none
+	std::atomic<int64_t>     m_interrupt_pending_ns {0}; // first unflushed interrupt, 0 if none
 
 	uint32_t m_const_ram[0x3000] = {0};
 

@@ -16,6 +16,7 @@
 #include "LinuxSyscalls/ThreadManager.h"
 #include "Thunks.h"
 
+#include "common/fastTls.h"
 #include "cpu/guestCpu.h"
 
 #include <cstdint>
@@ -36,11 +37,27 @@ struct Runtime {
 // Valid once Init() has succeeded.
 Runtime& GetRuntime();
 
-// Innermost guest frame while an HLE thunk runs on this thread; null otherwise.
-inline thread_local FEXCore::Core::CpuStateFrame* g_hle_frame = nullptr;
+struct HleFrameTlsTag {};
+struct HleIdTlsTag {};
 
-// Stub id of the trap being serviced on this thread; kNoHleId outside a thunk.
-inline thread_local uint32_t g_hle_id = kNoHleId;
+// Innermost guest frame while an HLE thunk runs on this thread; null otherwise.
+inline FEXCore::Core::CpuStateFrame*& HleFrameSlot() noexcept {
+	return Common::FastTls::Slot<FEXCore::Core::CpuStateFrame*, HleFrameTlsTag>::Get();
+}
+
+// Encoded stub id of the trap being serviced on this thread: 0 = kNoHleId, otherwise (id + 1).
+inline uint32_t& HleIdEncodedSlot() noexcept {
+	return Common::FastTls::Slot<uint32_t, HleIdTlsTag>::Get();
+}
+
+inline uint32_t GetHleId() noexcept {
+	const uint32_t encoded = HleIdEncodedSlot();
+	return encoded == 0u ? kNoHleId : encoded - 1u;
+}
+
+inline void SetHleId(uint32_t id) noexcept {
+	HleIdEncodedSlot() = (id == kNoHleId) ? 0u : (id + 1u);
+}
 
 // Syscall-400 entry point installed by Init(). Dispatches to the thunk registered for the stub id.
 uint64_t HleSyscall(FEXCore::Core::CpuStateFrame* frame, uint64_t arg0, uint64_t arg1, uint64_t arg2,

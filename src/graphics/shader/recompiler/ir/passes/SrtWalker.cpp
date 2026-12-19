@@ -8,6 +8,7 @@
 
 #include "common/abi.h"
 #include "common/assert.h"
+#include "common/fastTls.h"
 #include "common/hostArch.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/demonsPcRenderParity.h"
@@ -49,19 +50,26 @@ bool ExtendedScalarRunsEnabled() {
 
 } // namespace
 
+struct SrtTlsState {
+	const char*       trace_site      = nullptr;
+	SrtReadLog*       read_log        = nullptr;
+	const SrtRuntime* read_source     = nullptr;
+	SrtThreadReader   thread_reader   = nullptr;
+	void*             thread_userdata = nullptr;
+	bool              thread_failed   = false;
+};
+struct SrtTlsStateTag {};
+inline SrtTlsState& SrtTls() noexcept {
+	return Common::FastTls::Slot<SrtTlsState, SrtTlsStateTag>::Get();
+}
+
 const char*& SpecializationTraceSite() {
-	thread_local const char* site = nullptr;
-	return site;
+	return SrtTls().trace_site;
 }
 
 namespace {
 
 std::atomic<SrtHostRead> g_host_read {nullptr};
-
-// The read log of the materialization running on this thread (ScopedSrtReadLog), and the
-// runtime whose readers the logging wrappers forward to.
-thread_local SrtReadLog*       t_read_log    = nullptr;
-thread_local const SrtRuntime* t_read_source = nullptr;
 
 constexpr uint32_t NoEntry  = UINT32_MAX;
 constexpr uint64_t LogPage  = 4096;
@@ -69,7 +77,7 @@ constexpr uint64_t LogPage  = 4096;
 // Appends one access, or extends the last successful access of the same kind when this one
 // continues it on the same 4 KiB page (one re-read per table row instead of one per dword).
 void LogAccess(SrtReadLog::Kind kind, uint64_t address, const void* data, size_t bytes, bool ok) {
-	auto* log = t_read_log;
+	auto* log = SrtTls().read_log;
 	if (log == nullptr || !log->complete) return;
 	const bool has_values = ok && kind != SrtReadLog::Kind::Mapped;
 	// Exact replay can never validate failed/host reads or oversized scalar
@@ -111,15 +119,12 @@ void LogAccess(SrtReadLog::Kind kind, uint64_t address, const void* data, size_t
 	log->entries.push_back(entry);
 }
 
-thread_local SrtThreadReader t_thread_reader   = nullptr;
-thread_local void*           t_thread_userdata = nullptr;
-thread_local bool            t_thread_failed   = false;
-
 void HostReadUnlogged(uint64_t address, void* data, size_t size) {
-	if (t_thread_reader != nullptr) {
-		if (!t_thread_reader(t_thread_userdata, address, data, size)) {
+	auto& tls = SrtTls();
+	if (tls.thread_reader != nullptr) {
+		if (!tls.thread_reader(tls.thread_userdata, address, data, size)) {
 			std::memset(data, 0, size);
-			t_thread_failed = true;
+			tls.thread_failed = true;
 		}
 		return;
 	}
@@ -132,43 +137,48 @@ void HostReadUnlogged(uint64_t address, void* data, size_t size) {
 
 void HostRead(uint64_t address, void* data, size_t size) {
 	HostReadUnlogged(address, data, size);
-	if (t_read_log != nullptr) LogAccess(SrtReadLog::Kind::Host, address, data, size, true);
+	if (SrtTls().read_log != nullptr) LogAccess(SrtReadLog::Kind::Host, address, data, size, true);
 }
 
 void NoteUserDataRead(size_t index) {
-	if (!t_read_log) return;
-	if (t_read_log->merge_adjacent) {
-		t_read_log->NoteUserData(index);
-	} else if (t_read_log->capture_exact_user_data) {
-		if (index >= 64) t_read_log->complete = false;
-		else t_read_log->exact_user_data_mask |= uint64_t{1} << index;
+	auto* log = SrtTls().read_log;
+	if (!log) return;
+	if (log->merge_adjacent) {
+		log->NoteUserData(index);
+	} else if (log->capture_exact_user_data) {
+		if (index >= 64) log->complete = false;
+		else log->exact_user_data_mask |= uint64_t{1} << index;
 	}
 }
 
 bool LoggedSpecRead(void* userdata, uint64_t address, std::span<uint32_t> values) {
-	EXIT_IF(t_read_source == nullptr);
-	const bool ok = t_read_source->read_specialization_memory(userdata, address, values);
+	const auto* source = SrtTls().read_source;
+	EXIT_IF(source == nullptr);
+	const bool ok = source->read_specialization_memory(userdata, address, values);
 	LogAccess(SrtReadLog::Kind::Spec, address, values.data(), values.size_bytes(), ok);
 	return ok;
 }
 
 bool LoggedOrdinaryRead(void* userdata, uint64_t address, std::span<uint32_t> values) {
-	EXIT_IF(t_read_source == nullptr);
-	const bool ok = t_read_source->read_memory(userdata, address, values);
+	const auto* source = SrtTls().read_source;
+	EXIT_IF(source == nullptr);
+	const bool ok = source->read_memory(userdata, address, values);
 	LogAccess(SrtReadLog::Kind::Ordinary, address, values.data(), values.size_bytes(), ok);
 	return ok;
 }
 
 bool LoggedBranchRead(void* userdata, uint64_t address, std::span<uint32_t> values) {
-	EXIT_IF(t_read_source == nullptr);
-	const bool ok = t_read_source->read_branch_memory(userdata, address, values);
+	const auto* source = SrtTls().read_source;
+	EXIT_IF(source == nullptr);
+	const bool ok = source->read_branch_memory(userdata, address, values);
 	LogAccess(SrtReadLog::Kind::Branch, address, values.data(), values.size_bytes(), ok);
 	return ok;
 }
 
 bool LoggedMapped(uint64_t address, uint64_t size) {
-	EXIT_IF(t_read_source == nullptr);
-	const bool ok = t_read_source->mapped(address, size);
+	const auto* source = SrtTls().read_source;
+	EXIT_IF(source == nullptr);
+	const bool ok = source->mapped(address, size);
 	LogAccess(SrtReadLog::Kind::Mapped, address, nullptr, size, ok);
 	return ok;
 }
@@ -176,24 +186,27 @@ bool LoggedMapped(uint64_t address, uint64_t size) {
 } // namespace
 
 ScopedSrtThreadReader::ScopedSrtThreadReader(SrtThreadReader reader, void* userdata)
-    : m_previous_reader(t_thread_reader), m_previous_userdata(t_thread_userdata), m_previous_failed(t_thread_failed) {
-	t_thread_reader   = reader;
-	t_thread_userdata = userdata;
-	t_thread_failed   = false;
+    : m_previous_reader(SrtTls().thread_reader), m_previous_userdata(SrtTls().thread_userdata),
+      m_previous_failed(SrtTls().thread_failed) {
+	auto& tls           = SrtTls();
+	tls.thread_reader   = reader;
+	tls.thread_userdata = userdata;
+	tls.thread_failed   = false;
 }
 
 ScopedSrtThreadReader::~ScopedSrtThreadReader() {
-	t_thread_reader   = m_previous_reader;
-	t_thread_userdata = m_previous_userdata;
-	t_thread_failed   = m_previous_failed;
+	auto& tls           = SrtTls();
+	tls.thread_reader   = m_previous_reader;
+	tls.thread_userdata = m_previous_userdata;
+	tls.thread_failed   = m_previous_failed;
 }
 
 bool SrtThreadReaderActive() {
-	return t_thread_reader != nullptr;
+	return SrtTls().thread_reader != nullptr;
 }
 
 bool ScopedSrtThreadReader::Failed() const {
-	return t_thread_failed;
+	return SrtTls().thread_failed;
 }
 
 void SrtReadLog::Clear() {
@@ -212,18 +225,21 @@ void SrtReadLog::NoteUserData(size_t index) {
 }
 
 ScopedSrtReadLog::ScopedSrtReadLog(SrtReadLog& log, const SrtRuntime& source, bool record_ordinary)
-    : m_previous_log(t_read_log), m_previous_source(t_read_source), m_source(source), m_record_ordinary(record_ordinary) {
+    : m_previous_log(SrtTls().read_log), m_previous_source(SrtTls().read_source), m_source(source),
+      m_record_ordinary(record_ordinary) {
 	log.Clear();
 	log.merge_adjacent = source.read_clean_memory == nullptr;
 	// An ordinary reader of the caller's would be an unlogged input.
 	if (source.read_memory != nullptr && !record_ordinary) log.complete = false;
-	t_read_log    = &log;
-	t_read_source = &m_source;
+	auto& tls       = SrtTls();
+	tls.read_log    = &log;
+	tls.read_source = &m_source;
 }
 
 ScopedSrtReadLog::~ScopedSrtReadLog() {
-	t_read_log    = m_previous_log;
-	t_read_source = m_previous_source;
+	auto& tls       = SrtTls();
+	tls.read_log    = m_previous_log;
+	tls.read_source = m_previous_source;
 }
 
 SrtRuntime ScopedSrtReadLog::Runtime() const {
@@ -416,10 +432,11 @@ bool SrtReadCapture::ReadCleanRun(void* userdata, uint64_t address, std::span<ui
 }
 
 bool SrtReadCapture::CanBatchOrdinaryReads(const SrtRuntime& runtime) {
-	if (t_read_log == nullptr) return true;
+	const auto& tls = SrtTls();
+	if (tls.read_log == nullptr) return true;
 	if (runtime.read_memory == LoggedOrdinaryRead) {
-		if (t_read_source == nullptr) return false;
-		const auto* source = t_read_source;
+		if (tls.read_source == nullptr) return false;
+		const auto* source = tls.read_source;
 		while (source->read_memory == ReadOrdinary)
 			source = &static_cast<const SrtReadCapture*>(source->userdata)->m_source;
 		// A capture of HostRead contributes Kind::Host as well as the outer
@@ -431,14 +448,16 @@ bool SrtReadCapture::CanBatchOrdinaryReads(const SrtRuntime& runtime) {
 }
 
 bool SrtReadCapture::CapturesOrdinaryReads(const SrtRuntime& runtime) {
-	if (runtime.read_memory == LoggedOrdinaryRead && t_read_source != nullptr)
-		return CapturesOrdinaryReads(*t_read_source);
+	const auto* source = SrtTls().read_source;
+	if (runtime.read_memory == LoggedOrdinaryRead && source != nullptr)
+		return CapturesOrdinaryReads(*source);
 	return runtime.read_memory == ReadOrdinary;
 }
 
 void SrtReadCapture::ObserveOrdinaryRead(const SrtRuntime& runtime, uint64_t address, size_t bytes) {
-	if (runtime.read_memory == LoggedOrdinaryRead && t_read_source != nullptr) {
-		ObserveOrdinaryRead(*t_read_source, address, bytes);
+	const auto* source = SrtTls().read_source;
+	if (runtime.read_memory == LoggedOrdinaryRead && source != nullptr) {
+		ObserveOrdinaryRead(*source, address, bytes);
 		return;
 	}
 	if (runtime.read_memory != ReadOrdinary) return;
@@ -447,9 +466,33 @@ void SrtReadCapture::ObserveOrdinaryRead(const SrtRuntime& runtime, uint64_t add
 	capture.m_ranges.emplace_back(address, bytes);
 }
 
+size_t SrtReadCapture::SaveOrdinaryCapture(const SrtRuntime& runtime) {
+	const auto* source = SrtTls().read_source;
+	if (runtime.read_memory == LoggedOrdinaryRead && source != nullptr) {
+		return SaveOrdinaryCapture(*source);
+	}
+	if (runtime.read_memory != ReadOrdinary) return 0;
+	return static_cast<const SrtReadCapture*>(runtime.userdata)->m_ranges.size();
+}
+
+void SrtReadCapture::RestoreOrdinaryCapture(const SrtRuntime& runtime, size_t saved) {
+	const auto* source = SrtTls().read_source;
+	if (runtime.read_memory == LoggedOrdinaryRead && source != nullptr) {
+		RestoreOrdinaryCapture(*source, saved);
+		return;
+	}
+	if (runtime.read_memory != ReadOrdinary) return;
+	auto& capture = *static_cast<SrtReadCapture*>(runtime.userdata);
+	if (saved < capture.m_ranges.size()) {
+		capture.m_ranges.resize(saved);
+	}
+}
+
 SrtRuntime CleanRuntime(SrtRuntime runtime) {
 	runtime.read_scalar_run = nullptr;
 	runtime.read_clean_run = nullptr;
+	runtime.can_deferred_native_word = nullptr;
+	runtime.deferred_native_words = nullptr;
 	runtime.read_memory = runtime.read_specialization_memory != nullptr
 	                          ? runtime.read_specialization_memory
 	                          : +[](void*, uint64_t, std::span<uint32_t>) { return false; };
@@ -459,6 +502,8 @@ SrtRuntime CleanRuntime(SrtRuntime runtime) {
 SrtRuntime BranchRuntime(SrtRuntime runtime) {
 	runtime.read_scalar_run = nullptr;
 	runtime.read_clean_run = nullptr;
+	runtime.can_deferred_native_word = nullptr;
+	runtime.deferred_native_words = nullptr;
 	EXIT_IF(runtime.read_branch_memory == nullptr);
 	runtime.read_memory                = runtime.read_branch_memory;
 	runtime.read_specialization_memory = runtime.read_branch_memory;
@@ -829,6 +874,188 @@ bool RunSrtWalkLevel(const SrtWalkLevel& level, const uint8_t* parent, uint32_t*
 	return true;
 }
 
+// Coherent fast-path of RunSrtWalkProgram for KYTY_DS_SRT_COHERENT=1 (read_clean_memory != nullptr).
+// Walks the precompiled flat table tree using batched clean-page reads (up to 16 dwords per call),
+// falling back to the full evaluator if any pointer or leaf is GPU-dirty or unmapped.
+bool RunSrtWalkLevelCoherent(const SrtWalkLevel& level, const uint8_t* parent, const SrtRuntime& runtime,
+                             uint32_t* flat, ResourcePlan::EvaluationContext::Entry* entries,
+                             uint64_t generation, ResourcePlan::EvaluationContext::Entry* clean_entries,
+                             uint64_t clean_generation, bool parent_is_guest, bool log_active,
+                             bool captured) {
+	uint64_t pointer = 0;
+	if (parent_is_guest) {
+		uint64_t ptr_address = 0;
+		if (!AddSignedAddress(reinterpret_cast<uint64_t>(parent), level.pointer_offset, ptr_address) ||
+		    ptr_address < GUEST_MEMORY_MIN) {
+			return false;
+		}
+		uint32_t ptr_words[2] {};
+		if (!runtime.read_clean_memory(runtime.userdata, ptr_address, {ptr_words, 2u})) {
+			return false;
+		}
+		if (captured) {
+			SrtReadCapture::ObserveOrdinaryRead(runtime, ptr_address, 4u);
+			SrtReadCapture::ObserveOrdinaryRead(runtime, ptr_address + 4u, 4u);
+		}
+		if (log_active) {
+			LogAccess(SrtReadLog::Kind::Mapped, ptr_address, nullptr, sizeof(pointer), true);
+			LogAccess(SrtReadLog::Kind::Ordinary, ptr_address, ptr_words, sizeof(pointer), true);
+		}
+		pointer = static_cast<uint64_t>(ptr_words[0]) | (static_cast<uint64_t>(ptr_words[1]) << 32u);
+	} else {
+		std::memcpy(&pointer, parent + level.pointer_offset, sizeof(pointer));
+	}
+	const uint64_t base = pointer & (AddressMask & ~uint64_t {3});
+	if (base < GUEST_MEMORY_MIN + static_cast<uint64_t>(-std::min<int64_t>(level.first, 0))) return false;
+	if (level.last > 0 && base > AddressMask - static_cast<uint64_t>(level.last)) return false;
+	const auto* table = reinterpret_cast<const uint8_t*>(base);
+
+	const auto& reads = level.reads;
+	// Fast path: when all reads of this table level span <= 1 KiB on a single 4 KiB page,
+	// prove & copy the whole page span in ONE read_clean_run call (one page proof + one fence).
+	std::array<uint32_t, 256> level_buf;
+	bool                      have_level_buf = false;
+	int32_t                   level_min_off  = 0;
+	if (runtime.read_clean_run != nullptr && reads.size() > 1u) {
+		const int32_t min_o = reads.front().offset;
+		const int32_t max_o = reads.back().offset;
+		if (max_o >= min_o && ((min_o | max_o) & 3) == 0) {
+			const uint64_t span_bytes = static_cast<uint64_t>(static_cast<int64_t>(max_o) - min_o) + 4u;
+			uint64_t       span_addr  = 0;
+			if (span_bytes <= sizeof(level_buf) && AddSignedAddress(base, min_o, span_addr) &&
+			    span_addr >= GUEST_MEMORY_MIN && (span_addr & 4095u) + span_bytes <= 4096u) {
+				have_level_buf = runtime.read_clean_run(
+				    runtime.userdata, span_addr, {level_buf.data(), static_cast<size_t>(span_bytes / 4u)});
+				level_min_off = min_o;
+			}
+		}
+	}
+	for (size_t i = 0; i < reads.size();) {
+		uint64_t addr = 0;
+		if (!AddSignedAddress(base, reads[i].offset, addr) || addr < GUEST_MEMORY_MIN) return false;
+		const bool is_clean = reads[i].clean;
+		// Batch contiguous 4-byte reads of the same clean-ness within one 4 KiB page (up to 16 dwords).
+		const size_t max_in_page = static_cast<size_t>((4096u - (addr & 4095u)) / 4u);
+		const size_t limit       = std::min<size_t>({reads.size() - i, size_t {16}, max_in_page});
+		size_t       run         = 1;
+		while (run < limit && reads[i + run].clean == is_clean &&
+		       reads[i + run].offset == reads[i].offset + static_cast<int32_t>(run * 4u)) {
+			++run;
+		}
+		const uint64_t           bytes = run * 4u;
+		std::array<uint32_t, 16> words;
+		const uint32_t*          word_ptr = nullptr;
+		if (have_level_buf) {
+			word_ptr = &level_buf[static_cast<size_t>((reads[i].offset - level_min_off) / 4)];
+		} else {
+			if (!runtime.read_clean_memory(runtime.userdata, addr, {words.data(), run})) return false;
+			word_ptr = words.data();
+		}
+		if (captured && !is_clean) {
+			for (size_t j = 0; j < run; ++j) {
+				SrtReadCapture::ObserveOrdinaryRead(runtime, addr + j * 4u, 4u);
+			}
+		}
+		if (log_active) {
+			const auto kind = is_clean ? SrtReadLog::Kind::Spec : SrtReadLog::Kind::Ordinary;
+			if (captured) {
+				for (size_t j = 0; j < run; ++j) {
+					LogAccess(SrtReadLog::Kind::Mapped, addr + j * 4u, nullptr, 4u, true);
+					LogAccess(kind, addr + j * 4u, word_ptr + j, 4u, true);
+				}
+			} else {
+				LogAccess(SrtReadLog::Kind::Mapped, addr, nullptr, bytes, true);
+				LogAccess(kind, addr, word_ptr, bytes, true);
+			}
+		}
+		for (size_t j = 0; j < run; ++j) {
+			const auto& r                     = reads[i + j];
+			flat[r.flat_offset]               = word_ptr[j];
+			entries[r.entry_index].value      = word_ptr[j];
+			entries[r.entry_index].generation = generation;
+			if (is_clean && clean_entries != nullptr) {
+				clean_entries[r.entry_index].value      = word_ptr[j];
+				clean_entries[r.entry_index].generation = clean_generation;
+			}
+		}
+		i += run;
+	}
+	for (const auto& child: level.children) {
+		if (!RunSrtWalkLevelCoherent(child, table, runtime, flat, entries, generation, clean_entries,
+		                             clean_generation, true, log_active, captured)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+bool RunSrtWalkProgramCoherent(const SrtWalkProgram& walk, const SrtRuntime& runtime, uint32_t* flat,
+                               ResourcePlan::EvaluationContext::Entry* entries, uint64_t generation,
+                               ResourcePlan::EvaluationContext::Entry* clean_entries,
+                               uint64_t clean_generation) {
+	if (runtime.user_data.size() < walk.user_data_count) return false;
+	if (walk.has_clean_slots && clean_entries == nullptr) return false;
+	auto* const log        = SrtTls().read_log;
+	const bool  log_active = log != nullptr && log->complete;
+	const bool  captured   = SrtReadCapture::CapturesOrdinaryReads(runtime);
+	const size_t saved_capture = captured ? SrtReadCapture::SaveOrdinaryCapture(runtime) : 0;
+	// Checkpoint read_log so a GPU-dirty fallback leaves zero partial entries behind.
+	size_t                                                               saved_entries = 0;
+	size_t                                                               saved_values  = 0;
+	std::array<uint32_t, static_cast<size_t>(SrtReadLog::Kind::Ordinary) + 1u> saved_last {};
+	std::array<uint64_t, 4>                                              saved_ud_inline {};
+	size_t                                                               saved_ud_size = 0;
+	std::vector<uint64_t>                                                saved_ud_heap;
+	uint64_t                                                             saved_ud_mask  = 0;
+	bool                                                                 saved_complete = true;
+	if (log != nullptr) {
+		saved_entries  = log->entries.size();
+		saved_values   = log->values.size();
+		saved_last     = log->last_entry;
+		saved_ud_size  = log->user_data_words.size();
+		if (saved_ud_size <= saved_ud_inline.size()) {
+			for (size_t k = 0; k < saved_ud_size; ++k) saved_ud_inline[k] = log->user_data_words[k];
+		} else {
+			saved_ud_heap = log->user_data_words;
+		}
+		saved_ud_mask  = log->exact_user_data_mask;
+		saved_complete = log->complete;
+	}
+	const auto rollback = [&] {
+		if (captured) {
+			SrtReadCapture::RestoreOrdinaryCapture(runtime, saved_capture);
+		}
+		if (log != nullptr) {
+			log->entries.resize(saved_entries);
+			log->values.resize(saved_values);
+			log->last_entry = saved_last;
+			if (saved_ud_size <= saved_ud_inline.size()) {
+				log->user_data_words.assign(saved_ud_inline.begin(), saved_ud_inline.begin() + saved_ud_size);
+			} else {
+				log->user_data_words = std::move(saved_ud_heap);
+			}
+			log->exact_user_data_mask = saved_ud_mask;
+			log->complete             = saved_complete;
+		}
+	};
+	for (const auto& root: walk.roots) {
+		if (root.pointer_offset < 0 ||
+		    static_cast<size_t>(root.pointer_offset) + 8u > runtime.user_data.size() * 4u) {
+			rollback();
+			return false;
+		}
+		NoteUserDataRead(static_cast<size_t>(root.pointer_offset) / 4u);
+		NoteUserDataRead((static_cast<size_t>(root.pointer_offset) + 7u) / 4u);
+		if (!RunSrtWalkLevelCoherent(root, reinterpret_cast<const uint8_t*>(runtime.user_data.data()),
+		                             runtime, flat, entries, generation, clean_entries,
+		                             clean_generation, false, log_active, captured)) {
+			rollback();
+			return false;
+		}
+	}
+	return true;
+}
+
 bool RunSrtWalkProgram(const SrtWalkProgram& walk, const uint32_t* user_data, uint32_t* flat,
                        ResourcePlan::EvaluationContext::Entry* entries, uint64_t generation,
                        size_t user_data_size, SrtAddressProbe mapped) {
@@ -836,7 +1063,7 @@ bool RunSrtWalkProgram(const SrtWalkProgram& walk, const uint32_t* user_data, ui
 	for (const auto& root: walk.roots) {
 		// The root pointer is the 64-bit user-data pair at its byte offset.
 		if (root.pointer_offset < 0 || static_cast<size_t>(root.pointer_offset) + 8u > user_data_size * 4u) {
-			if (t_read_log != nullptr) t_read_log->complete = false;
+			if (auto* log = SrtTls().read_log; log != nullptr) log->complete = false;
 			return false; // Earlier continued into an out-of-bounds root memcpy.
 		}
 		NoteUserDataRead(static_cast<size_t>(root.pointer_offset) / 4u);
@@ -1291,8 +1518,11 @@ void CompileSrtWalker(ResourcePlan& program) {
 		level.first          = reads.begin()->first;
 		level.last           = reads.rbegin()->first;
 		for (const auto& [offset, read]: reads) {
+			const auto* inst     = read->value.ResolveInstruction();
+			const bool  is_clean = inst->Flags<SrtReadFlags>().clean != 0u;
+			if (is_clean) walk->has_clean_slots = true;
 			level.reads.push_back({offset, read->flat_offset,
-			    read->value.ResolveInstruction()->EvaluationIndex(program.evaluation_value_count)});
+			    inst->EvaluationIndex(program.evaluation_value_count), is_clean});
 		}
 		for (const auto& [offset, read]: reads) {
 			const auto child = pointer_uses.find(read->value.ResolveInstruction());
@@ -1338,8 +1568,9 @@ SrtWalker::SrtWalker(SrtWalker& parent, Value active_mask, bool clean,
 
 SrtWalker::~SrtWalker() {
 	if (m_session != this) return;
-	for (auto& context: m_scratch.evaluation_contexts)
-		if (context.session == this) context.session = nullptr;
+	for (auto* context: m_scratch.context_ptrs) {
+		if (context->session == this) context->session = nullptr;
+	}
 }
 
 bool SrtWalker::Evaluate(Value value, uint32_t& result) {
@@ -1352,23 +1583,44 @@ bool SrtWalker::Evaluate(Value value, uint32_t& result) {
 }
 
 ResourcePlan::EvaluationContext& SrtWalker::AcquireContext() {
-	ResourcePlan::EvaluationContext* unused = nullptr;
-	for (auto& context: m_scratch.evaluation_contexts) {
-		if (context.session == m_session && context.active_mask == m_active_mask &&
-		    context.read_policy == m_read_policy) return context;
-		if (context.session == nullptr && unused == nullptr) unused = &context;
+	auto& ptrs = m_scratch.context_ptrs;
+	if (__builtin_expect(ptrs.size() != m_scratch.evaluation_contexts.size(), 0)) {
+		ptrs.clear();
+		ptrs.reserve(m_scratch.evaluation_contexts.size());
+		for (auto& ctx: m_scratch.evaluation_contexts) ptrs.push_back(&ctx);
 	}
-	auto& context = unused != nullptr ? *unused : m_scratch.evaluation_contexts.emplace_back();
-	context.session = m_session;
-	context.active_mask = m_active_mask;
-	context.read_policy = m_read_policy;
-	context.generation += 4;
-	return context;
+	ResourcePlan::EvaluationContext* unused = nullptr;
+	if (m_session == this) {
+		// Brand-new root session: no context can already belong to `this`.
+		for (auto* context: ptrs) {
+			if (__builtin_expect(context->session == nullptr, 1)) {
+				unused = context;
+				break;
+			}
+		}
+	} else {
+		for (auto* context: ptrs) {
+			if (context->session == m_session && context->read_policy == m_read_policy &&
+			    context->active_mask == m_active_mask) {
+				return *context;
+			}
+			if (context->session == nullptr && unused == nullptr) unused = context;
+		}
+	}
+	if (unused == nullptr) {
+		unused = &m_scratch.evaluation_contexts.emplace_back();
+		ptrs.push_back(unused);
+	}
+	unused->session     = m_session;
+	unused->active_mask = m_active_mask;
+	unused->read_policy = m_read_policy;
+	unused->generation += 4;
+	return *unused;
 }
 
 void SrtWalker::ResetUnknowns() {
-	for (auto& context: m_scratch.evaluation_contexts) {
-		if (context.session == m_session) ++context.unknown_epoch;
+	for (auto* context: m_scratch.context_ptrs) {
+		if (context->session == m_session) ++context->unknown_epoch;
 	}
 }
 
@@ -1690,6 +1942,10 @@ bool SrtWalker::EvaluateInstWithOperands(const Inst& inst, uint64_t& result, Rea
 		case ValueOpcode::ReadFirstLane: {
 			if (!m_active_mask.IsEmpty() && inst.Arg(1).Resolve() == m_active_mask) {
 				return EvaluateWide(inst.Arg(0), result);
+			}
+			if ((m_read_policy & 1u) != 0u) {
+				SrtWalker active(*this, inst.Arg(1), true, nullptr);
+				return active.EvaluateWide(inst.Arg(0), result);
 			}
 			SrtWalker clean_active(*this, inst.Arg(1), true);
 			SrtWalker active(*this, inst.Arg(1), false, &clean_active);
@@ -2025,13 +2281,32 @@ bool SrtWalker::EvaluateInstWithOperands(const Inst& inst, uint64_t& result, Rea
 				return true;
 			}
 			if (!left) {
-				// Only lanes satisfying the left EXEC factor can make the conjunction
-				// true. Use a separate memo so this assumption cannot escape its RHS.
-				SrtWalker active(m_clean_evaluator != nullptr ? *m_clean_evaluator : *this,
-				                 inst.Arg(0));
-				if (active.EvaluateWide(inst.Arg(1), b) && b == 0u) {
-					result = 0u;
-					return true;
+				// Only construct a nested active-mask SrtWalker (AcquireContext + full RHS re-walk)
+				// when RHS can actually reference the LHS active-mask value (or exceeds quick scan).
+				const Value needle = inst.Arg(0).Resolve();
+				int budget = 24;
+				const auto may_contain = [&](auto&& self, Value v, int depth) -> bool {
+					v = v.Resolve();
+					if (v == needle) return true;
+					if (v.IsImmediate()) return false;
+					if (depth <= 0 || --budget <= 0) return true;
+					const auto* cur = v.ResolveInstruction();
+					if (cur == nullptr) return false;
+					const size_t n = cur->NumArgs();
+					for (size_t i = 0; i < n; ++i) {
+						if (self(self, cur->Arg(i), depth - 1)) return true;
+					}
+					return false;
+				};
+				if (may_contain(may_contain, inst.Arg(1), 6)) {
+					// Only lanes satisfying the left EXEC factor can make the conjunction
+					// true. Use a separate memo so this assumption cannot escape its RHS.
+					SrtWalker active(m_clean_evaluator != nullptr ? *m_clean_evaluator : *this,
+					                 inst.Arg(0));
+					if (active.EvaluateWide(inst.Arg(1), b) && b == 0u) {
+						result = 0u;
+						return true;
+					}
 				}
 			}
 			return false;
@@ -2277,8 +2552,9 @@ size_t SrtWalker::RefreshCleanRun(std::vector<uint32_t>& flat, uint32_t slot,
 			}
 			// A logged proof is not itself a guest access. Log the original
 			// fields below, preserving their order and excluding the gaps.
-			const auto mapped = m_runtime.mapped == LoggedMapped && t_read_source
-			    ? t_read_source->mapped : m_runtime.mapped;
+			const auto* tls_source = SrtTls().read_source;
+			const auto mapped = m_runtime.mapped == LoggedMapped && tls_source
+			    ? tls_source->mapped : m_runtime.mapped;
 			std::array<uint32_t, 1024> words;
 			if (batch >= 2) ::Libs::Graphics::UfcPerf::NoteFastPath(
 			    ::Libs::Graphics::UfcPerf::FastPath::SrtMissWideAttempts);
@@ -2306,7 +2582,7 @@ size_t SrtWalker::RefreshCleanRun(std::vector<uint32_t>& flat, uint32_t slot,
 					m_context.values[read.result_slot] = {word, m_context.generation};
 					flat[m_program.srt_reads[slot + j].flat_offset] = word;
 				}
-				if (t_read_log) {
+				if (SrtTls().read_log) {
 					const bool scalar_log = captured || first.user_pair == UINT32_MAX;
 					// Preserve the old narrow reader's <=64-byte access
 					// groups. Splitting every contiguous field into its
@@ -2341,7 +2617,9 @@ std::shared_ptr<const NativeSrtSnapshot> SrtWalker::CaptureNativeSrt() const {
 	const auto bytes = m_program.srt_reads.size() * sizeof(uint32_t);
 	if (bytes - 1 > AddressMask - address || !m_runtime.mapped || !m_runtime.mapped(address, bytes)) return {};
 	auto native = m_runtime.capture_native_srt(address, bytes);
-	if (native && t_read_log != nullptr) t_read_log->complete = false;
+	if (native) {
+		if (auto* log = SrtTls().read_log; log != nullptr) log->complete = false;
+	}
 	return native;
 }
 
@@ -2349,13 +2627,13 @@ bool SrtWalker::RefreshFlatBuffer(std::vector<uint32_t>& flat) {
 	const ::Libs::Graphics::UfcPerf::StageScope measured_stage(::Libs::Graphics::UfcPerf::Stage::SrtWalk);
 	if (!m_program.srt_plan_complete) return false;
 	// The x86 code walker reads memory itself, past a thread reader (ScopedSrtThreadReader).
-	if (m_program.srt_code && m_runtime.read_memory == nullptr && (!KYTY_HOST_X86 || t_thread_reader == nullptr)) {
+	if (m_program.srt_code && m_runtime.read_memory == nullptr && (!KYTY_HOST_X86 || SrtTls().thread_reader == nullptr)) {
 		flat.resize(m_program.srt_reads.size());
 		m_scratch.active_sources.clear();
 		m_context.values.resize(m_program.evaluation_value_count);
 #if KYTY_HOST_X86
 		// The generated walker reads guest memory itself, past the read log.
-		if (t_read_log != nullptr) t_read_log->complete = false;
+		if (auto* log = SrtTls().read_log; log != nullptr) log->complete = false;
 		using Walker = bool KYTY_SYSV_ABI (*)(const uint32_t*, uint32_t*,
 		    ResourcePlan::EvaluationContext::Entry*, uint64_t, size_t);
 		if (m_program.srt_code->getCode<Walker>()(m_runtime.user_data.data(), flat.data(),
@@ -2372,6 +2650,37 @@ bool SrtWalker::RefreshFlatBuffer(std::vector<uint32_t>& flat) {
 #endif
 		// A table the native walk rejects (e.g. a null pointer) falls back to the evaluator.
 	}
+#if !KYTY_HOST_X86
+	// All GPU-dirty native-leaf / producer-sampler / mixed-SRT captures only trigger when a read
+	// hits GPU-dirty memory. RunSrtWalkProgramCoherent only succeeds when every single read is
+	// proved clean via read_clean_memory; any GPU-dirty read cleanly rolls back and falls through.
+	if (m_program.srt_code && m_runtime.read_clean_memory != nullptr && m_active_mask.IsEmpty() &&
+	    m_program.control_flow.empty() &&
+	    (!m_program.srt_code->has_clean_slots ||
+	     (m_clean_evaluator != nullptr && m_runtime.read_specialization_memory != nullptr))) {
+		flat.resize(m_program.srt_reads.size());
+		m_scratch.active_sources.clear();
+		m_context.values.resize(m_program.evaluation_value_count);
+		ResourcePlan::EvaluationContext::Entry* clean_entries = nullptr;
+		uint64_t clean_gen = 0;
+		if (m_program.srt_code->has_clean_slots) {
+			m_clean_evaluator->m_context.values.resize(m_program.evaluation_value_count);
+			clean_entries = m_clean_evaluator->m_context.values.data();
+			clean_gen     = m_clean_evaluator->m_context.generation;
+		}
+		if (RunSrtWalkProgramCoherent(*m_program.srt_code, m_runtime, flat.data(),
+		                              m_context.values.data(), m_context.generation,
+		                              clean_entries, clean_gen)) {
+			::Libs::Graphics::UfcPerf::NoteFastPath(::Libs::Graphics::UfcPerf::FastPath::SrtProgram);
+			return true;
+		}
+		// Invalidate any partial memo slots written before fallback.
+		m_context.generation += 4u;
+		if (m_program.srt_code->has_clean_slots) {
+			m_clean_evaluator->m_context.generation += 4u;
+		}
+	}
+#endif
 	static const bool ordered_flat = [] {
 		const char* v = std::getenv("KYTY_DS_SRT_ORDERED_FLAT");
 		return v && v[0] == '1' && v[1] == '\0';
@@ -2436,7 +2745,7 @@ bool SrtWalker::RefreshFlatBuffer(std::vector<uint32_t>& flat) {
                 // The host graph proved these words have no CPU consumer.
                 // The specialized shader reads them from the native producer.
                 // A value-less native binding must never enter CPU memo replay.
-                if(t_read_log)t_read_log->complete=false;
+                if(auto* log=SrtTls().read_log)log->complete=false;
                 flat[read.flat_offset]=0;
                 return true;
             }
@@ -2482,10 +2791,56 @@ bool SrtWalker::RefreshFlatBuffer(std::vector<uint32_t>& flat) {
                         (flat[read.flat_offset]=static_cast<uint32_t>(base),true);
                 } else words.push_back({address,slot});
                 // A native snapshot never constitutes a CPU value witness.
-                if(t_read_log)t_read_log->complete=false;
+                if(auto* log=SrtTls().read_log)log->complete=false;
 				SrtReadCapture::ObserveOrdinaryRead(m_runtime,address,4);
 				flat[read.flat_offset]=0; // staging only; must be replaced by GPU copy
 				return true;
+			}
+		}
+		if (!clean && m_runtime.deferred_native_words && m_runtime.can_deferred_native_word &&
+		    slot < m_program.srt_deferred_leaf_slots.size() && m_program.srt_deferred_leaf_slots[slot]) {
+			const auto& direct = m_program.srt_direct_reads[slot];
+			uint64_t base = 0, address = 0, lo = 0, hi = 0;
+			bool have_base = CurrentDirectBase(direct, base);
+			if (!have_base && EvaluateWide(direct.low, lo) && EvaluateWide(direct.high, hi)) {
+				base = ((hi << 32u) | static_cast<uint32_t>(lo)) & AddressMask;
+				have_base = true;
+			}
+			if (have_base && base >= GUEST_MEMORY_MIN &&
+			    AddSignedAddress(base & ~uint64_t {3}, direct.relative, address) &&
+			    m_runtime.mapped && m_runtime.mapped(address, 4)) {
+				uint32_t word = 0;
+				if (m_runtime.read_branch_memory &&
+				    m_runtime.read_branch_memory(m_runtime.userdata, address, {&word, 1})) {
+					if (direct.user_pair != UINT32_MAX) {
+						NoteUserDataRead(direct.user_pair);
+						NoteUserDataRead(direct.user_pair + 1u);
+					}
+					SrtReadCapture::ObserveOrdinaryRead(m_runtime, address, 4);
+					LogAccess(SrtReadLog::Kind::Mapped, address, nullptr, 4, true);
+					LogAccess(SrtReadLog::Kind::Ordinary, address, &word, 4, true);
+					m_context.values.resize(m_program.evaluation_value_count);
+					m_context.values[direct.result_slot] = {word, m_context.generation};
+					flat[read.flat_offset] = word;
+					return true;
+				}
+				if (m_runtime.can_deferred_native_word(address)) {
+					auto& words = *m_runtime.deferred_native_words;
+					const auto prior = std::ranges::find_if(words, [&](const auto& w) { return w.slot == slot; });
+					if (prior != words.end()) {
+						if (prior->address == address) {
+							if (auto* log = SrtTls().read_log) log->complete = false;
+							flat[read.flat_offset] = 0u;
+							return true;
+						}
+					} else if (words.size() < DemonsMixedSrt::MaxWords) {
+						words.push_back({address, slot});
+						if (auto* log = SrtTls().read_log) log->complete = false;
+						SrtReadCapture::ObserveOrdinaryRead(m_runtime, address, 4);
+						flat[read.flat_offset] = 0u; // staging placeholder; resolved by Back GPU copy
+						return true;
+					}
+				}
 			}
 		}
 		if (!clean && m_program.srt_direct_reads.size() == m_program.srt_reads.size()) {
@@ -2550,8 +2905,9 @@ bool SrtWalker::RefreshFlatBuffer(std::vector<uint32_t>& flat) {
 						const auto limit = std::min<size_t>({first.run_length, count - i,
 						                                    (4096 - (addr & 4095)) / 4});
 						for (; batch < limit && slot_at(i + batch) == slot + batch && !is_producer_word(slot+static_cast<uint32_t>(batch)); ++batch) {
-							const auto index = m_program.srt_direct_reads[slot + batch].result_slot;
-							if (m_program.srt_reads[slot + batch].flat_offset >= flat.size() ||
+							const uint32_t cur_slot = slot + static_cast<uint32_t>(batch);
+							const auto index = m_program.srt_direct_reads[cur_slot].result_slot;
+							if (m_program.srt_reads[cur_slot].flat_offset >= flat.size() ||
 							    (index < m_context.values.size() &&
 							     (m_context.values[index].generation & ~uint64_t{3}) == m_context.generation))
 								break;
@@ -2575,7 +2931,7 @@ bool SrtWalker::RefreshFlatBuffer(std::vector<uint32_t>& flat) {
 								m_context.values[index] = {words[j], m_context.generation};
 								flat[m_program.srt_reads[slot + j].flat_offset] = words[j];
 							}
-							if (t_read_log) {
+							if (SrtTls().read_log) {
 								if (captured || first.user_pair == UINT32_MAX) {
 									// Captured refresh used one DWORD per callback before
 									// batching. Keep its log and admission budget unchanged.

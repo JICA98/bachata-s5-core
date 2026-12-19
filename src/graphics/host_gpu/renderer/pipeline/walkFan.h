@@ -1,6 +1,7 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_WALKFAN_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_WALKFAN_H_
 
+#include "common/fastTls.h"
 #include "graphics/shader/recompiler/ir/ResourceSnapshot.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
@@ -139,6 +140,13 @@ public:
 		}
 		return false;
 	}
+	void Clear() noexcept {
+		m_pending.clear();
+		m_jobs.clear();
+		m_walked_count = 0;
+		m_next         = 0;
+		view.reset();
+	}
 
 private:
 	std::vector<std::shared_ptr<WalkJob>> m_pending;
@@ -154,8 +162,15 @@ private:
 
 // The front's sink while it requests the programs of an item (ProgramCache::Get submits jobs
 // instead of walking), and the recorder's list while it records that item.
-inline thread_local PrewalkList* t_walk_sink = nullptr;
-inline thread_local PrewalkList* t_prewalk   = nullptr;
+// Uses Common::FastTls::Slot to avoid Android arm64 dynamic TLSDESC overhead on Front/Back.
+struct WalkSinkTag {};
+struct PrewalkTag {};
+[[nodiscard]] inline PrewalkList*& WalkSinkSlot() noexcept {
+	return Common::FastTls::Slot<PrewalkList*, WalkSinkTag>::Get();
+}
+[[nodiscard]] inline PrewalkList*& PrewalkSlot() noexcept {
+	return Common::FastTls::Slot<PrewalkList*, PrewalkTag>::Get();
+}
 
 class ScopedList {
 public:

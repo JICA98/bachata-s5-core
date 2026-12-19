@@ -131,9 +131,14 @@ uint32_t ParseCrumbKinds(const char* spec) {
 
 GpuTimer::GpuTimer(GraphicContext& graphics, MasterSemaphore& master)
     : m_graphics(graphics), m_master(master) {
-	m_sample_regions = !Common::PerfStats::Enabled() && UfcPerf::AstroEnabled();
-	m_light = !Common::PerfStats::Enabled() && !m_sample_regions && (UfcPerf::DsCostsEnabled() || UfcPerf::UfcStageCostsEnabled());
-	if ((!Common::PerfStats::Enabled() && !m_light && !m_sample_regions) || graphics.queue_family == static_cast<uint32_t>(-1)) {
+	const long pass_prof    = EnvLong("KYTY_GPU_PASS_PROFILE", 0);
+	const bool full_profile = Common::PerfStats::Enabled() || pass_prof != 0;
+	m_profile_stride        = (!Common::PerfStats::Enabled() && pass_prof > 1)
+	                              ? static_cast<uint32_t>(std::min<long>(pass_prof, 64L))
+	                              : 1u;
+	m_sample_regions = !full_profile && UfcPerf::AstroEnabled();
+	m_light = !full_profile && !m_sample_regions && (UfcPerf::DsCostsEnabled() || UfcPerf::UfcStageCostsEnabled());
+	if ((!full_profile && !m_light && !m_sample_regions) || graphics.queue_family == static_cast<uint32_t>(-1)) {
 		return;
 	}
 	// Keep lightweight DS cost collection unless explicitly disabled. Full per-region
@@ -156,7 +161,7 @@ GpuTimer::GpuTimer(GraphicContext& graphics, MasterSemaphore& master)
 	m_last_dump_ns = Common::PerfStats::Detail::MonotonicNs();
 	m_start_ns     = m_last_dump_ns;
 	m_instance     = g_instances.fetch_add(1, std::memory_order_relaxed);
-	if (m_instance == 0 && !m_sample_regions) {
+	if (m_instance == 0 && !m_sample_regions && m_profile_stride <= 1u) {
 		CreateProbe();
 	}
 	if (!m_sample_regions && EnvLong("KYTY_GPU_BREADCRUMBS", 0) != 0) {
@@ -401,6 +406,8 @@ void GpuTimer::Begin(vk::CommandBuffer buffer) {
 		m_sample_rng ^= m_sample_rng << 5;
 		if ((m_sample_rng & (m_sample_regions?7u:63u)) != 0u) return;
         if(m_sample_regions)++m_sample_selected;
+	} else if (m_profile_stride > 1u) {
+		if ((m_profile_seq++ % m_profile_stride) != 0u) return;
 	}
 	Collect();
 	if (!m_light) RecordProbe(buffer);
@@ -594,9 +601,10 @@ void GpuTimer::MaybeDump() {
 	if (sorted.empty() && !m_sample_regions) {
 		return;
 	}
-	char head[96];
-	std::snprintf(head, sizeof(head), "[perf-gpu%u] busy=%.1fms/s top regions (ms/s, count/s):",
-	              m_instance, static_cast<double>(m_window_busy_ns) / 1e6 / seconds);
+	const double scale = static_cast<double>(m_profile_stride);
+	char head[128];
+	std::snprintf(head, sizeof(head), "[perf-gpu%u] busy=%.1fms/s (stride=%u) top regions (ms/s, count/s):",
+	              m_instance, static_cast<double>(m_window_busy_ns) * scale / 1e6 / seconds, m_profile_stride);
 	std::string line = head;
     if(m_sample_regions) {
         // These are observed sums only, not extrapolated GPU utilization.
@@ -612,15 +620,15 @@ void GpuTimer::MaybeDump() {
 	char        file_name[32];
 	std::snprintf(file_name, sizeof(file_name), "_perf_gpu%u.txt", m_instance);
 	if (FILE* out = m_sample_regions?nullptr:std::fopen(file_name, "w"); out != nullptr) {
-		std::fprintf(out, "# last %.1f s, GPU busy %.1f ms/s; region ms/s, count/s, us/each, "
+		std::fprintf(out, "# last %.1f s (stride=%u), GPU busy %.1f ms/s; region ms/s, count/s, us/each, "
 		                  "draws/each, Kindices/each\n",
-		             seconds, static_cast<double>(m_window_busy_ns) / 1e6 / seconds);
+		             seconds, m_profile_stride, static_cast<double>(m_window_busy_ns) * scale / 1e6 / seconds);
 		for (size_t i = 0; i < std::min(sorted.size(), kFileTop); i++) {
 			const auto& [name, cost] = sorted[i];
 			const auto each = static_cast<double>(cost.count);
 			std::fprintf(out, "%8.2f %7.1f %8.1f %6.1f %8.1f  %s\n",
-			             static_cast<double>(cost.ns) / 1e6 / seconds,
-			             static_cast<double>(cost.count) / seconds,
+			             static_cast<double>(cost.ns) * scale / 1e6 / seconds,
+			             static_cast<double>(cost.count) * scale / seconds,
 			             static_cast<double>(cost.ns) / 1e3 / each,
 			             static_cast<double>(cost.draws) / each,
 			             static_cast<double>(cost.indices) / 1e3 / each, name.c_str());
@@ -635,8 +643,8 @@ void GpuTimer::MaybeDump() {
                 name.c_str(),cost.ns/1e6,cost.count,cost.draws);
         else
 		std::snprintf(part, sizeof(part), " [%s]=%.1f(%.0f)", name.c_str(),
-		              static_cast<double>(cost.ns) / 1e6 / seconds,
-		              static_cast<double>(cost.count) / seconds);
+		              static_cast<double>(cost.ns) * scale / 1e6 / seconds,
+		              static_cast<double>(cost.count) * scale / seconds);
 		line += part;
 	}
 	if(m_sample_regions)Log::WriteToConsoleAndLog(line+"\n");

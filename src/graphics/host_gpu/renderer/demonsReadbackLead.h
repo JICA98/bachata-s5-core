@@ -7,7 +7,7 @@ namespace Libs::Graphics {
 // Scheduling hints only: never cache contents or grant read access.
 class DemonsReadbackLead {
 public:
-    static constexpr uint64_t MinWaitNs = 2'000'000, MaxAge = 8192, MinSubmitGap = 16;
+    static constexpr uint64_t MinWaitNs = 2'000'000, MaxAge = 8192, MinSubmitGap = 2;
     void Observe(uint64_t address, uint64_t size, uint64_t tick, uint64_t wait_ns) {
         if (!Valid(address, size) || size > 64 || !tick || wait_ns < MinWaitNs) return;
         for (auto& entry : entries) {

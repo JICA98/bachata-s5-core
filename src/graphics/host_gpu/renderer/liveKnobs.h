@@ -1,6 +1,7 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_LIVEKNOBS_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_LIVEKNOBS_H_
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -56,16 +57,54 @@ struct Snapshot {
 // the live knobs. Only the skip keys are used. Empty for other titles or without the variable.
 [[nodiscard]] const Snapshot& TitleWorkarounds();
 
+// Fast-path inline flags (resolved once on first call, zero cross-TU call when off).
+namespace Detail {
+[[nodiscard]] bool InitEnabledSlow() noexcept;
+[[nodiscard]] bool InitTitleWorkaroundsSlow() noexcept;
+extern std::atomic<int8_t> g_enabled_cache;
+extern std::atomic<int8_t> g_workarounds_cache;
+[[nodiscard]] inline bool EnabledFast() noexcept {
+	const int8_t v = g_enabled_cache.load(std::memory_order_relaxed);
+	if (__builtin_expect(v >= 0, 1)) return v != 0;
+	return InitEnabledSlow();
+}
+[[nodiscard]] inline bool WorkaroundsFast() noexcept {
+	const int8_t v = g_workarounds_cache.load(std::memory_order_relaxed);
+	if (__builtin_expect(v >= 0, 1)) return v != 0;
+	return InitTitleWorkaroundsSlow();
+}
+[[nodiscard]] bool    SkipShaderSlow(uint64_t guest_hash);
+[[nodiscard]] bool    SkipMeshDrawSlow(uint64_t mesh_hash);
+[[nodiscard]] bool    SkipMeshDispatchSlow(uint64_t mesh_hash);
+[[nodiscard]] bool    DrawMarksSlow();
+[[nodiscard]] int64_t IntSlow(std::string_view name, int64_t fallback);
+} // namespace Detail
+
 // The skip queries below match the live knobs and the title workarounds.
-[[nodiscard]] bool SkipShader(uint64_t guest_hash);
+[[nodiscard]] inline bool SkipShader(uint64_t guest_hash) {
+	if (__builtin_expect(!Detail::EnabledFast() && !Detail::WorkaroundsFast(), 1)) return false;
+	return Detail::SkipShaderSlow(guest_hash);
+}
 // mesh-skip-draw= / mesh-skip-cs= for an emulated mesh stage's guest hash.
-[[nodiscard]] bool SkipMeshDraw(uint64_t mesh_hash);
-[[nodiscard]] bool SkipMeshDispatch(uint64_t mesh_hash);
-[[nodiscard]] bool DrawMarks();
+[[nodiscard]] inline bool SkipMeshDraw(uint64_t mesh_hash) {
+	if (__builtin_expect(!Detail::EnabledFast() && !Detail::WorkaroundsFast(), 1)) return false;
+	return Detail::SkipMeshDrawSlow(mesh_hash);
+}
+[[nodiscard]] inline bool SkipMeshDispatch(uint64_t mesh_hash) {
+	if (__builtin_expect(!Detail::EnabledFast() && !Detail::WorkaroundsFast(), 1)) return false;
+	return Detail::SkipMeshDispatchSlow(mesh_hash);
+}
+[[nodiscard]] inline bool DrawMarks() {
+	if (__builtin_expect(!Detail::EnabledFast(), 1)) return false;
+	return Detail::DrawMarksSlow();
+}
 
 // The integer value of <name> in the current file, or `fallback` when it is absent (or live knobs
 // are off).
-[[nodiscard]] int64_t Int(std::string_view name, int64_t fallback);
+[[nodiscard]] inline int64_t Int(std::string_view name, int64_t fallback) {
+	if (__builtin_expect(!Detail::EnabledFast(), 1)) return fallback;
+	return Detail::IntSlow(name, fallback);
+}
 
 } // namespace Libs::Graphics::LiveKnobs
 

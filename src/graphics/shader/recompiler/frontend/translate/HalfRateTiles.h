@@ -6,6 +6,7 @@
 // and the two output stores. It is built only when every patch point decodes to the expected
 // instruction.
 
+#include "graphics/shader/halfRateTiles.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 #include "graphics/shader/recompiler/ir/Block.h"
 #include "graphics/shader/recompiler/ir/Value.h"
@@ -20,6 +21,8 @@ namespace Libs::Graphics::ShaderRecompiler::Frontend {
 
 struct HalfRatePlan {
 	bool                              half           = false; // false: light-list capture only
+	bool                              ds_sun_shadow  = false; // Demon's Souls SunShadowResolve 1/4-rate
+	const HalfRateTiles::DsLightingDesc* ds_lighting = nullptr; // Demon's Souls 4-tile-packed adaptive lighting
 	bool                              capture        = false; // KYTY_RT_HALF_CHECK log
 	uint32_t                          capture_region = 0;
 	uint32_t                          lds_base_bytes = 0;     // the patch's sample arrays
@@ -79,7 +82,11 @@ struct HalfRatePlan {
 	Decoder::Instruction              gbuffer_desc;
 	Decoder::Instruction              depth_load;
 	Decoder::Instruction              gbuffer_load;
+	Decoder::Instruction              gbuffer_load0; // DS lighting: G-buffer layer 0 (albedo)
+	Decoder::Instruction              srt0_load;     // DS lighting: s_load_dwordx2 s_srt0, s[0:1], null
+	Decoder::Instruction              srt8_load;     // DS lighting: s_load_dwordx2 s_srt8, s[0:1], 0x8
 	Decoder::Instruction              color_desc;
+	Decoder::Instruction              color_load;    // DS lighting: additive target read
 	Decoder::Instruction              color_store;
 	Decoder::Instruction              luma_desc;
 	Decoder::Instruction              luma_store;
@@ -91,8 +98,8 @@ struct HalfRatePlan {
 
 // variant: HalfRateTiles::kVariantHalf or kVariantCaptureOnly; lds_dwords: the program's LDS size
 // (including the patch's words for the half variant).
-std::optional<HalfRatePlan> MakeHalfRatePlan(const Decoder::Program& decoded, uint8_t variant,
-                                             uint32_t lds_dwords, uint8_t fill_mode, bool capture,
-                                             std::string* reason);
+std::optional<HalfRatePlan> MakeHalfRatePlan(uint64_t shader_hash, const Decoder::Program& decoded,
+                                             uint8_t variant, uint32_t lds_dwords, uint8_t fill_mode,
+                                             bool capture, std::string* reason);
 
 } // namespace Libs::Graphics::ShaderRecompiler::Frontend

@@ -43,6 +43,10 @@ DppTargetLane EmitDppRowShiftTargetLane(EmitterState& state, uint32_t subid, uin
 
 DppTargetLane EmitDppRowRotateRightTargetLane(EmitterState& state, uint32_t subid,
                                               uint32_t amount) {
+	if (amount == 8u) {
+		return {Binary(state, spv::OpBitwiseXor, TypeU32(state), subid, ConstantU32(state, 8u)),
+		        ConstantBool(state, true)};
+	}
 	// Rotation wraps within the row, so only the low four lane bits change.
 	const auto rotated = Binary(state, spv::OpISub, TypeU32(state), subid, ConstantU32(state, amount));
 	return {EmitNative<spv::OpBitFieldInsert, IR::Type::U32>(state, subid, rotated,

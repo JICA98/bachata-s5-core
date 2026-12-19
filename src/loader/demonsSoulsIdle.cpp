@@ -36,17 +36,46 @@ static void KYTY_SYSV_ABI NativeIdleBackoff() {
     // poll returned "no work". Short-lived empty queues retain the original
     // 50-us delay; sustained busy polling progressively sleeps longer without
     // changing the guest poll result, registers or job submission semantics.
-    thread_local uint32_t empty_streak = 0;
-    thread_local auto last_sleep = std::chrono::steady_clock::time_point {};
-    const auto now = std::chrono::steady_clock::now();
-    if (last_sleep == std::chrono::steady_clock::time_point {} ||
-        now - last_sleep > std::chrono::milliseconds(2)) {
-        empty_streak = 0;
+#if defined(__aarch64__)
+    static const uint64_t kTwoMsTicks = []() noexcept -> uint64_t {
+        uint64_t freq = 0;
+        asm volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+        return freq >= 1000u ? (freq / 500u) : 38400u;
+    }();
+    auto read_cnt = []() noexcept -> uint64_t {
+        uint64_t v = 0;
+        asm volatile("mrs %0, cntvct_el0" : "=r"(v));
+        return v;
+    };
+    struct IdleState {
+        uint32_t empty_streak = 0;
+        uint64_t last_sleep   = 0;
+    };
+    thread_local IdleState state {};
+    const uint64_t now = read_cnt();
+    if (state.last_sleep == 0 || now - state.last_sleep > kTwoMsTicks) {
+        state.empty_streak = 0;
     }
-    if (empty_streak < 4096u) ++empty_streak;
-    const auto delay_us = IdleBackoffMicroseconds(empty_streak);
+    if (state.empty_streak < 4096u) ++state.empty_streak;
+    const auto delay_us = IdleBackoffMicroseconds(state.empty_streak);
     std::this_thread::sleep_for(std::chrono::microseconds(delay_us));
-    last_sleep = std::chrono::steady_clock::now();
+    state.last_sleep = read_cnt();
+#else
+    struct IdleState {
+        uint32_t empty_streak = 0;
+        std::chrono::steady_clock::time_point last_sleep {};
+    };
+    thread_local IdleState state {};
+    const auto now = std::chrono::steady_clock::now();
+    if (state.last_sleep == std::chrono::steady_clock::time_point {} ||
+        now - state.last_sleep > std::chrono::milliseconds(2)) {
+        state.empty_streak = 0;
+    }
+    if (state.empty_streak < 4096u) ++state.empty_streak;
+    const auto delay_us = IdleBackoffMicroseconds(state.empty_streak);
+    std::this_thread::sleep_for(std::chrono::microseconds(delay_us));
+    state.last_sleep = std::chrono::steady_clock::now();
+#endif
     const auto total = g_idle_sleeps.fetch_add(1,std::memory_order_relaxed) + 1;
     if (total == 1 || (total % 1000000) == 0) {
         std::printf("[DS_IDLE] empty_job_yields=%llu backoff_us=%u\n",

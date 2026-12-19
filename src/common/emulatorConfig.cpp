@@ -8,15 +8,20 @@
 namespace Config {
 
 static std::unique_ptr<ConfigOptions> g_config;
+static bool                           g_is_ds_lighting_dump = false;
 
 void Initialize() {
 	EXIT_IF(g_config != nullptr);
 
-	g_config = std::make_unique<ConfigOptions>();
+	g_config              = std::make_unique<ConfigOptions>();
+	g_is_ds_lighting_dump = false;
+	g_graphics_debug_dump_active.store(false, std::memory_order_release);
 }
 
 void Shutdown() {
 	g_config.reset();
+	g_is_ds_lighting_dump = false;
+	g_graphics_debug_dump_active.store(false, std::memory_order_release);
 }
 
 void Load(const ConfigOptions& cfg) {
@@ -25,7 +30,12 @@ void Load(const ConfigOptions& cfg) {
 	EXIT_IF(!IsConfiguredUserIdValid(cfg.user_id));
 	EXIT_IF(cfg.controller_speaker_volume > 100 || cfg.controller_vibration_intensity > 100);
 
-	*g_config = cfg;
+	*g_config             = cfg;
+	g_is_ds_lighting_dump = !g_config->shader_dump_folder.empty() &&
+	                        g_config->shader_dump_folder.filename() == "ds-lighting-dumps";
+	g_graphics_debug_dump_active.store(
+	    g_config->graphics_debug_dump_enabled && g_config->printf_direction != LogDirection::Silent,
+	    std::memory_order_release);
 }
 
 uint32_t GetScreenWidth() {
@@ -220,6 +230,10 @@ bool GraphicsDebugDumpEnabled() {
 
 const std::filesystem::path& GetShaderDumpFolder() {
 	return g_config->shader_dump_folder;
+}
+
+bool IsDsLightingDump() {
+	return g_is_ds_lighting_dump;
 }
 
 LogDirection GetPrintfDirection() {

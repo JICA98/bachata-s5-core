@@ -2862,11 +2862,10 @@ void* RuntimeLinker::ApplicationHeapMalloc(uint64_t size) {
 
 namespace Loader::GuestAbi::HleTrace {
 
-bool Enabled() {
-	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_HLE_TRACE");
-		return value != nullptr && std::strcmp(value, "1") == 0;
-	}();
+bool InitEnabled() {
+	const char* value = std::getenv("KYTY_HLE_TRACE");
+	const bool enabled = value != nullptr && std::strcmp(value, "1") == 0;
+	g_enabled.store(enabled ? 1 : 0, std::memory_order_relaxed);
 	return enabled;
 }
 

@@ -23,8 +23,7 @@ class RenderContext;
 struct PreparedBindings;
 namespace DemonsPrelightTrace {
 inline bool Enabled() {
-    return DemonsCausalMatrix::Mode()==DemonsCausalMatrix::Trace &&
-        Config::GetShaderDumpFolder().filename()=="ds-lighting-dumps";
+    return DemonsCausalMatrix::Mode()==DemonsCausalMatrix::Trace && Config::IsDsLightingDump();
 }
 inline std::atomic<uint64_t> known_size{1};
 inline bool Matches(uint64_t address,uint64_t bytes) {
@@ -394,14 +393,23 @@ inline void BufferWriter(uint64_t tick,const char* op,uint64_t address,uint64_t 
 }
 // Distinguish guest draw admission from pipeline admission. Fallback is not a drop.
 struct CommandScope {
-    uint64_t old=command_seq;
-    bool old_prepared=command_prepared;
+    bool active=false;
+    uint64_t old=0;
+    bool old_prepared=false;
     const char* outcome="returned_without_prepared";
+    CommandScope()=default;
     explicit CommandScope(nlohmann::json data){
+        Begin(std::move(data));
+    }
+    void Begin(nlohmann::json data){
+        active=true;
+        old=command_seq;
+        old_prepared=command_prepared;
         command_seq=data.is_null()?0:Record(std::move(data));
         command_prepared=false;
     }
     ~CommandScope(){
+        if(!__builtin_expect(active,0))return;
         if(command_seq)Record({{"kind","command_return"},{"command",command_seq},
             {"prepared",command_prepared},{"outcome",command_prepared?"prepared":outcome}});
         command_seq=old;command_prepared=old_prepared;

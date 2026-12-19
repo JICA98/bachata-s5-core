@@ -41,6 +41,10 @@ private:
     const char* previous_phase;
 };
 
+[[noreturn]] [[gnu::noinline]] [[gnu::cold]] void ReportOperandIndexOutOfRange(ValueOpcode opcode,
+                                                                               size_t      index,
+                                                                               size_t      argc);
+
 class Value {
 public:
 	Value() = default;
@@ -243,10 +247,21 @@ inline Inst* Value::TryInstruction() const {
 }
 inline Inst* Value::ResolveInstruction() const {
 	EXIT_IF(type != Type::Opaque);
-	return IsIdentity() ? inst->Arg(0).ResolveInstruction() : inst;
+	Inst* cur = inst;
+	while (__builtin_expect(cur->GetOpcode() == ValueOpcode::Identity, 0)) {
+		const auto next = cur->Arg(0);
+		EXIT_IF(next.type != Type::Opaque);
+		cur = next.inst;
+	}
+	return cur;
 }
 inline Value Value::Resolve() const {
-	return IsIdentity() ? inst->Arg(0).Resolve() : *this;
+	Value cur = *this;
+	while (__builtin_expect(cur.type == Type::Opaque && cur.inst->GetOpcode() == ValueOpcode::Identity,
+	                        0)) {
+		cur = cur.inst->Arg(0);
+	}
+	return cur;
 }
 inline ScalarReg Value::ScalarRegister() const {
 	EXIT_IF(type != Type::ScalarReg);
@@ -328,15 +343,22 @@ inline size_t Inst::NumPhiBlocks() const {
 	return num_args == PhiArity ? phi_args.size() : 0;
 }
 inline Value Inst::Arg(size_t index) const {
-	if (index >= NumArgs()) {
-		EXIT("IR operand index out of range: opcode=%u index=%zu argc=%zu shader=%016llx phase=%s\n",
-		     static_cast<unsigned>(opcode), index, NumArgs(),
-		     static_cast<unsigned long long>(operand_context_shader),operand_context_phase);
+	if (__builtin_expect(num_args <= InlineArity, 1)) {
+		if (__builtin_expect(index < num_args, 1)) {
+			return fixed_args[index];
+		}
+		ReportOperandIndexOutOfRange(opcode, index, num_args);
 	}
-	if (num_args <= InlineArity) {
-		return fixed_args[index];
+	if (num_args == PhiArity) {
+		if (__builtin_expect(index < phi_args.size(), 1)) {
+			return phi_args[index].second;
+		}
+		ReportOperandIndexOutOfRange(opcode, index, phi_args.size());
 	}
-	return num_args == PhiArity ? phi_args[index].second : large_args[index];
+	if (__builtin_expect(index < num_args, 1)) {
+		return large_args[index];
+	}
+	ReportOperandIndexOutOfRange(opcode, index, num_args);
 }
 inline Block* Inst::PhiBlock(size_t index) const {
 	EXIT_IF(opcode != ValueOpcode::Phi || index >= phi_args.size());

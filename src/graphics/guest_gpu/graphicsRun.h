@@ -3,6 +3,7 @@
 
 #include "common/abi.h"
 #include "common/common.h"
+#include "common/fastTls.h"
 #include "common/threads.h"
 #include "common/uniqueFunction.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
@@ -47,7 +48,13 @@ public:
 	[[nodiscard]] int GetFrameNum() const;
     void DumpQueueDiagnostics();
 
-	[[nodiscard]] static bool IsGpuThread() noexcept;
+	[[nodiscard]] static bool IsGpuThread() noexcept {
+		if (Common::FastTls::IsPm4Thread()) [[likely]] {
+			return true;
+		}
+		return IsGpuThreadSlow();
+	}
+	[[nodiscard]] static bool IsGpuThreadSlow() noexcept;
 	// KYTY_GPU_PIPELINE's record thread runs renderer work for the GPU thread: it is a GPU thread
 	// for IsGpuThread() (it takes faults inline) but processes no guest submissions.
 	static void MarkGpuHelperThread() noexcept;
@@ -82,7 +89,7 @@ private:
 	void              Enqueue(Submission submission);
 	// --submit-coalesce: keep the host command buffer open after a graphics submission while
 	// more are queued; FlushDeferred submits it once nothing else can run.
-	bool              TryDeferFlush();
+	bool              TryDeferFlush(bool complete);
 	void              FlushDeferred();
 	bool              HasRunnableWork();
 	[[nodiscard]] bool FrameFencePassed(const Submission& submission) const;

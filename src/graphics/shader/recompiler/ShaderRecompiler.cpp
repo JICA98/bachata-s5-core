@@ -65,10 +65,13 @@ uint32_t ComputeGroupPack(const IR::Program& ir, const CompileOptions& options) 
 	} else {
 		for (const auto* block: ir.blocks) {
 			for (const auto& inst: *block) {
+				if (IR::IsSubgroupReductionOpcode(inst.GetOpcode())) {
+					reason = "cross-lane op";
+					continue;
+				}
 				switch (inst.GetOpcode()) {
 					case IR::ValueOpcode::Barrier: reason = "workgroup barrier"; break;
 					// Cross-lane ops without wave-sliced lowering would mix the two halves.
-					case IR::ValueOpcode::SubgroupUMinU32:
 					case IR::ValueOpcode::Permlane16U32:
 					case IR::ValueOpcode::PermuteU32:
 					case IR::ValueOpcode::SwizzleU32:
@@ -778,6 +781,11 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 		decoded_dump = Decoder::ProgramToString(decoded);
 		if (options.early_dump) {
 			LOGF("%s decoded RDNA2 (early):\n%s", GetDumpLabel(options), decoded_dump.c_str());
+			if (options.dump_ir) {
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "[KYTY_SHADER_IR_DUMP] {} hash=0x{:016x} decoded RDNA2:\n{}\n",
+				    GetDumpLabel(options), options.shader_hash, decoded_dump));
+			}
 			if (options.stage == ShaderType::Pixel && options.input_info.pixel != nullptr) {
 				// SPI_PS_INPUT_CNTL_n: OFFSET [5:0], DEFAULT_VAL [9:8], FLAT_SHADE [10].
 				const auto& pixel = *options.input_info.pixel;
@@ -906,10 +914,12 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 	};
 	simplify();
 	pass_done("simplify1");
-	const auto read_lane_stats = IR::EliminateReadLane(
-	    ir, ir.wave_size,
+	const bool allow_reductions =
 	    options.device_features.subgroup_arithmetic ||
-	        !ShaderSubgroupOpsAvailable(options.device_features, ir.stage));
+	    !ShaderSubgroupOpsAvailable(options.device_features, ir.stage);
+	const auto read_lane_stats = IR::EliminateReadLane(
+	    ir, ir.wave_size, allow_reductions,
+	    allow_reductions && options.device_features.native_float_min_max);
 	if (read_lane_stats.rewritten_reads != 0 || read_lane_stats.rewritten_reductions != 0) {
 		LOGF("%s read-lane elimination: reads=%" PRIu32 " reductions=%" PRIu32 "\n",
 		     GetDumpLabel(options), read_lane_stats.rewritten_reads, read_lane_stats.rewritten_reductions);

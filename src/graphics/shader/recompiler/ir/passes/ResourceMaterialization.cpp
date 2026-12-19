@@ -832,7 +832,18 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			               (indirect.table_immediate & ~3u);
 			if (!ReadScalarTable(table_base, table_size, table_offset, runtime,
 			                     std::span(candidate.dwords).first(read_dwords))) {
-				return read_failed("table descriptor read", key, 0u, table_base, table_offset, descriptor_bytes);
+				if (table_size == UINT64_MAX && entry > 0u) {
+					static std::atomic<uint32_t> unmapped_logs {0};
+					if (unmapped_logs.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+						std::fprintf(stderr,
+						             "[KYTY_INDIRECT_FALLBACK] unmapped tail read resource=%u key=%u base=0x%" PRIx64
+						             " offset=0x%" PRIx64 " bytes=%zu -> null\n",
+						             resource_index, key, table_base, table_offset, descriptor_bytes);
+					}
+					candidate.dwords.fill(0u);
+				} else {
+					return read_failed("table descriptor read", key, 0u, table_base, table_offset, descriptor_bytes);
+				}
 			}
 		} else if (!clean.EvaluateDescriptor(sources[entry], candidate)) {
 			return false;
@@ -911,16 +922,45 @@ private:
 	uint32_t                                    count = 0;
 };
 
+static bool IsUnboundedScalarIndirectImage(const ResourcePlan& program, uint32_t base_index) {
+	if (base_index >= program.info.images.size()) return false;
+	const auto* src = Source(program, program.info.images[base_index].source);
+	if (src == nullptr || !src->indirect_descriptor || !src->indirect_descriptor->sources.empty()) {
+		return false;
+	}
+	const auto* table = Source(program, src->indirect_descriptor->table_source);
+	return table != nullptr && table->dword_count == 2u;
+}
+
 static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSnapshot& snapshot,
                                         ResourceSpecialization& specialization) {
 	for (uint32_t i = 0; i < specialization.images.size(); i++) {
-		const auto& descriptor = snapshot.images[i];
+		auto&       descriptor = snapshot.images[i];
 		auto&       image      = specialization.images[i];
 		const auto  base_index = i < program.info.images.size() ? i : image.indirect_root;
 		if (base_index >= program.info.images.size()) {
 			return SpecializationFail(fmt::format("image resource {} has an invalid root", i));
 		}
 		const auto& base = program.info.images[base_index];
+		const bool  speculative_tail = i >= program.info.images.size() &&
+		                              IsUnboundedScalarIndirectImage(program, base_index);
+		const auto  coerce_null = [&](const char* reason) {
+			static std::atomic<uint32_t> tail_logs {0};
+			if (tail_logs.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+				std::fprintf(stderr,
+				             "[KYTY_INDIRECT_FALLBACK] speculative tail image=%u root=%u pc=0x%08x reason=%s -> null\n",
+				             i, base_index, base.first_use_pc, reason);
+			}
+			descriptor.dwords.fill(0u);
+			image.fmask             = false;
+			image.mip_count         = ImageMipCount(base, descriptor);
+			image.conversion_format = Prospero::BufferFormat::kInvalid;
+			image.shader_swizzle    = {};
+			image.numeric_class     = base.atomic ? Prospero::TextureNumericClass::Uint
+			                                      : Prospero::TextureNumericClass::Float;
+			image.dimension         = Decoder::ImageDimension::Dim2D;
+			image.cube              = false;
+		};
 		if (base.resource_class == ImageResourceClass::None ||
 		    (base.atomic && base.resource_class != ImageResourceClass::Storage)) {
 			return SpecializationFail(fmt::format("image resource {} has an invalid class", i));
@@ -943,6 +983,10 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		}
 		const auto descriptor_dimension = DescriptorDimension(descriptor, base.dimension);
 		if (descriptor_dimension == Decoder::ImageDimension::Unknown) {
+			if (speculative_tail) {
+				coerce_null("unsupported_type");
+				continue;
+			}
 			return SpecializationFail(fmt::format(
 			    "image descriptor {} has unsupported type {}: {:08x},{:08x},{:08x},{:08x},"
 			    "{:08x},{:08x},{:08x},{:08x}",
@@ -959,6 +1003,10 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		                   : format != Prospero::BufferFormat::k32UInt &&
 		                         format != Prospero::BufferFormat::k32SInt &&
 		                         format != Prospero::BufferFormat::k32Float)) {
+			if (speculative_tail) {
+				coerce_null("atomic_format");
+				continue;
+			}
 			return SpecializationFail(
 			    fmt::format("atomic image descriptor {} uses unsupported format {}", i,
 			                static_cast<uint32_t>(format)));
@@ -970,6 +1018,10 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 			    image.indirect_root != ImageResource::NoIndirectImage ||
 			    std::ranges::any_of(program.info.sampled_pairs,
 			                        [&](const auto& pair) { return pair.image == i; })) {
+				if (speculative_tail) {
+					coerce_null("fmask");
+					continue;
+				}
 				return SpecializationFail("FMASK requires a direct image load");
 			}
 		}
@@ -985,6 +1037,10 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		if (!storage && (format == Prospero::BufferFormat::k11_11_10UNorm ||
 		                 format == Prospero::BufferFormat::k2_10_10_10UNorm)) {
 			if (image.indirect_root != ImageResource::NoIndirectImage) {
+				if (speculative_tail) {
+					coerce_null("packed_unorm");
+					continue;
+				}
 				return SpecializationFail("packed UNorm sampling requires a direct image");
 			}
 			if (std::ranges::any_of(program.info.sampled_pairs,
@@ -994,6 +1050,10 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		if (storage) {
 			if ((!raw_sint_storage && image.numeric_class == Prospero::TextureNumericClass::Sint) ||
 			    image.numeric_class == Prospero::TextureNumericClass::Unsupported) {
+				if (speculative_tail) {
+					coerce_null("storage_format");
+					continue;
+				}
 				return SpecializationFail(
 				    fmt::format("storage image descriptor {} uses unsupported format {}", i,
 				                static_cast<uint32_t>(format)));
@@ -1004,6 +1064,10 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		} else if (image.numeric_class == Prospero::TextureNumericClass::Unsupported ||
 		           (base.depth_compare &&
 		            image.numeric_class != Prospero::TextureNumericClass::Float)) {
+			if (speculative_tail) {
+				coerce_null("sampled_format");
+				continue;
+			}
 			auto message = fmt::format(
 			    "sampled image descriptor {} uses unsupported format {}: root={} source={} "
 			    "first_use_pc={:#x} r128={} words={:08x},{:08x},{:08x},{:08x},"
@@ -1103,6 +1167,23 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 			    image.mip_count != image_class.mip_count ||
 			    image.conversion_format != image_class.conversion_format ||
 			    (!storage_swizzle && image.shader_swizzle != image_class.shader_swizzle)) {
+				if (candidate >= program.info.images.size() &&
+				    IsUnboundedScalarIndirectImage(program, root_index)) {
+					static std::atomic<uint32_t> compat_logs {0};
+					if (compat_logs.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+						std::fprintf(stderr,
+						             "[KYTY_INDIRECT_FALLBACK] incompatible tail candidate=%u root=%u pc=0x%08x -> null\n",
+						             candidate, root_index, program.info.images[root_index].first_use_pc);
+					}
+					snapshot.images[candidate].dwords.fill(0u);
+					image.numeric_class     = image_class.numeric_class;
+					image.dimension         = image_class.dimension;
+					image.mip_count         = image_class.mip_count;
+					image.conversion_format = image_class.conversion_format;
+					image.shader_swizzle    = image_class.shader_swizzle;
+					image.cube              = image_class.cube;
+					continue;
+				}
 				return SpecializationFail(
 				    fmt::format("indirect image table at pc 0x{:08x} has incompatible candidates",
 				                program.info.images[root_index].first_use_pc));
@@ -1845,6 +1926,69 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 		if(std::ranges::none_of(plan.srt_native_leaf_slots,[](uint8_t v){return v!=0;}))
 			plan.srt_native_leaf_slots.clear();
 	}
+	// Deferred Front->Back native GPU SRT leaf proof: unlike srt_native_leaf_slots, a slot here
+	// MAY appear in control_flow branch conditions (and plans may have control phis), because the
+	// branch walker runs first with read_branch_memory (never seeing any staging placeholder), and
+	// we statically prove that NO descriptor_source, uniform_fill, sole_write_descriptor, or other
+	// srt_read transitively depends on the slot's load instruction.
+	if ((plan.stage == ShaderType::Vertex || plan.stage == ShaderType::Pixel || plan.stage == ShaderType::Compute) &&
+	    plan.resource_tracking_complete && plan.srt_plan_complete && !plan.bindless_images &&
+	    !program.has_address_writes && !plan.info.bda_writes && plan.source_reads.empty() &&
+	    plan.uniform_fill.fill.kind == UniformFillKind::None &&
+	    plan.uniform_fill.pattern_size.IsEmpty() && plan.uniform_fill.element_count.IsEmpty() &&
+	    std::ranges::all_of(plan.uniform_fill.values, [](Value v){return v.IsEmpty();}) &&
+	    !plan.srt_reads.empty() && plan.srt_reads.size() <= DemonsMixedSrt::MaxFlatWords &&
+	    plan.srt_direct_reads.size() == plan.srt_reads.size() &&
+	    std::ranges::none_of(plan.descriptor_sources, [](const auto& s){return s.indirect_descriptor.has_value();}) &&
+	    std::ranges::none_of(plan.value_storage, [](const auto& i){return i.GetOpcode()==ValueOpcode::ReadConst;}) &&
+	    std::ranges::none_of(plan.info.buffers, [](const auto& b){return b.indirect_root!=BufferResource::NoIndirectBuffer || !b.indirect_resources.empty();}) &&
+	    std::ranges::none_of(plan.info.images, [](const auto& b){return b.bindless || b.indirect_root!=ImageResource::NoIndirectImage || !b.indirect_resources.empty();}) &&
+	    std::ranges::none_of(plan.info.samplers, [](const auto& b){return b.indirect_root!=SamplerResource::NoIndirectSampler || !b.indirect_resources.empty();})) {
+		bool flat_identity = true;
+		for (size_t slot = 0; slot < plan.srt_reads.size(); ++slot) {
+			if (plan.srt_reads[slot].flat_offset != slot) { flat_identity = false; break; }
+		}
+		if (flat_identity) {
+			std::unordered_set<const Inst*> cpu_observed;
+			std::vector<const Inst*> worklist;
+			const auto mark = [&](Value v) {
+				v = v.Resolve();
+				if (const auto* inst = v.TryInstruction()) {
+					if (cpu_observed.insert(inst).second) worklist.push_back(inst);
+				}
+			};
+			for (const auto& ds: plan.descriptor_sources) {
+				for (Value w: ds.dwords) mark(w);
+			}
+			mark(plan.sole_write_descriptor.low);
+			mark(plan.sole_write_descriptor.high);
+			// Mark all strict ancestors of every srt_read (so an address/index input to another
+			// srt_read is marked cpu_observed, while a direct srt_read leaf itself is not).
+			for (const auto& r: plan.srt_reads) {
+				if (const auto* inst = r.value.Resolve().TryInstruction()) {
+					for (size_t a = 0; a < inst->NumArgs(); ++a) mark(inst->Arg(a));
+				}
+			}
+			while (!worklist.empty()) {
+				const auto* cur = worklist.back();
+				worklist.pop_back();
+				for (size_t a = 0; a < cur->NumArgs(); ++a) mark(cur->Arg(a));
+			}
+			plan.srt_deferred_leaf_slots.assign(plan.srt_reads.size(), 0u);
+			bool any_deferred = false;
+			for (size_t slot = 0; slot < plan.srt_reads.size(); ++slot) {
+				const auto* inst = plan.srt_direct_reads[slot].inst;
+				if (!inst || plan.srt_reads[slot].value.Resolve().TryInstruction() != inst) continue;
+				if (cpu_observed.contains(inst)) continue;
+				if (std::ranges::count_if(plan.srt_reads, [&](const auto& r) {
+				        return r.value.Resolve().TryInstruction() == inst;
+				    }) != 1) continue;
+				plan.srt_deferred_leaf_slots[slot] = 1u;
+				any_deferred = true;
+			}
+			if (!any_deferred) plan.srt_deferred_leaf_slots.clear();
+		}
+	}
 	// Every memo slot now, so walks only read the indices (they may run concurrently).
 	plan.resource_user_data_mask = 0;
 	for (const auto& inst: plan.value_storage) {
@@ -1909,6 +2053,8 @@ bool MaterializeGatedWriteDescriptor(const ResourcePlan& program, ResourcePlan::
 	pure.capture_mixed_srt = nullptr;
 	pure.get_producer_sampler_mirror = nullptr;
 	pure.native_words = nullptr;
+	pure.can_deferred_native_word = nullptr;
+	pure.deferred_native_words = nullptr;
 	pure.elide_invariant_guards = false;
 	uint64_t address = 0;
 	{
@@ -1935,6 +2081,7 @@ bool MaterializeResources(const ResourcePlan& program, ResourcePlan::Scratch& sc
                           ResourceSpecialization& specialization) {
 	const ::Libs::Graphics::UfcPerf::StageScope measured_stage(::Libs::Graphics::UfcPerf::Stage::Materialize);
 	snapshot.write_descriptor_gate = {};
+	snapshot.deferred_native_words.clear();
 	const bool diagnostic = DemonsCausalMatrix::Mode()==DemonsCausalMatrix::Trace;
 	SrtReadLog diagnostic_log;
 	std::optional<ScopedSrtReadLog> diagnostic_scope;
@@ -1955,6 +2102,10 @@ bool MaterializeResources(const ResourcePlan& program, ResourcePlan::Scratch& sc
     if(!diagnostic && runtime.capture_mixed_srt && runtime.can_native_word &&
         runtime.read_memory && !runtime.native_words && !program.srt_native_leaf_slots.empty()) {
         runtime.native_words=&deferred_leaves;
+    }
+    if(!diagnostic && runtime.can_deferred_native_word && !runtime.native_words &&
+        !program.srt_deferred_leaf_slots.empty()) {
+        runtime.deferred_native_words = &snapshot.deferred_native_words;
     }
 	snapshot.diagnostic_scalar_reads.clear();
 	snapshot.diagnostic_scalar_complete = false;

@@ -14,6 +14,7 @@
 #include "graphics/host_gpu/renderer/demonsQueueProbe.h"
 
 #include "common/assert.h"
+#include "common/fastTls.h"
 #include "common/guestTrace.h"
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
@@ -56,6 +57,10 @@
 #include <mutex>
 #include <semaphore>
 #include <string>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 #include <thread>
 #include <vector>
 #include <fmt/format.h>
@@ -174,6 +179,10 @@ bool GuestGpu::IsStopping() {
 void GuestGpu::SendCommand(Common::UniqueFunction<void>&& command) {
 	EXIT_IF(!command);
 	if (IsGpuThread()) {
+		if (!GpuPipeline::OnBack()) {
+			GpuPipeline::DrainForFront(GpuPipeline::DrainCause::SyncCommand);
+			m_renderer.GetBufferCache().StampPendingWrites();
+		}
 		command();
 		return;
 	}
@@ -188,6 +197,7 @@ void GuestGpu::ProcessCommands() {
 	EXIT_IF(!IsGpuThread());
 	if (m_pending_commands.load(std::memory_order_acquire) != 0) {
 		GpuPipeline::DrainForFront(GpuPipeline::DrainCause::SyncCommand); // sync commands read back what queued jobs record
+		m_renderer.GetBufferCache().StampPendingWrites();
 	}
 	while (m_pending_commands.load(std::memory_order_acquire) != 0) {
 		Common::UniqueFunction<void> command;
@@ -207,6 +217,10 @@ void GuestGpu::ProcessCommands() {
 void GuestGpu::SendCommandSync(Common::UniqueFunction<void>&& command) {
 	EXIT_IF(!command);
 	if (IsGpuThread()) {
+		if (!GpuPipeline::OnBack()) {
+			GpuPipeline::DrainForFront(GpuPipeline::DrainCause::SyncCommand);
+			m_renderer.GetBufferCache().StampPendingWrites();
+		}
 		command();
 		return;
 	}
@@ -451,9 +465,12 @@ CommandProcessor& GuestGpu::GetProcessor(uint32_t queue_id) {
 
 void CommandProcessor::Reset() {
 	m_sh_ctx.Reset();
+	++m_sh_gen;
 	m_ucfg.Reset();
 	m_ctx.Reset();
 	m_saved_ctx.Reset();
+	++m_ctx_gen;
+	++m_ucfg_gen;
 	m_context_state_pushed             = false;
 	m_index_type_and_size              = 0;
 	m_index_buffer_size                = 0;
@@ -479,9 +496,39 @@ void CommandProcessor::BufferInit() {
 	GetScheduler().Begin(m_ctx, m_ucfg, m_sh_ctx);
 }
 
+void CommandProcessor::BufferInitForFront() {
+	if (GetScheduler().Active() && GpuPipeline::BackIfCreated() != nullptr) {
+		if (!GetScheduler().FrontBoundTo(m_ctx, m_ucfg, m_sh_ctx)) {
+			GetScheduler().BindFrontRegisters(m_ctx, m_ucfg, m_sh_ctx);
+		}
+		return;
+	}
+	GpuPipeline::DrainForFront(GpuPipeline::DrainCause::EndOfStream);
+	m_renderer.GetBufferCache().StampPendingWrites();
+	BufferInit();
+}
+
 void CommandProcessor::BufferFlush() {
-	m_interrupt_pending_ns = 0;
+	m_interrupt_pending_ns.store(0, std::memory_order_release);
 	GetScheduler().Flush();
+}
+
+void CommandProcessor::QueueBufferFlush() {
+	if (m_pipe_on && m_drain_lite && !GpuPipeline::OnBack()) {
+		GpuPipeline::Back().Enqueue([this] {
+			if (GetScheduler().HasRecordedWork()) {
+				BufferFlush();
+			}
+		});
+		return;
+	}
+	if (!GpuPipeline::OnBack()) {
+		GpuPipeline::DrainForFront(GpuPipeline::DrainCause::EndOfStream);
+		m_renderer.GetBufferCache().StampPendingWrites();
+	}
+	if (GetScheduler().HasRecordedWork()) {
+		BufferFlush();
+	}
 }
 
 void CommandProcessor::FlushForInterrupt() {
@@ -490,9 +537,10 @@ void CommandProcessor::FlushForInterrupt() {
 	                     .count();
 	const auto flush_ns =
 	    Config::SubmitCoalesceEnabled() ? SubmitStats::InterruptFlushNs(kInterruptFlushCoalesceNs) : kInterruptFlushNs;
-	if (m_interrupt_pending_ns == 0) {
-		m_interrupt_pending_ns = now;
-	} else if (now - m_interrupt_pending_ns >= flush_ns) {
+	const auto pending = m_interrupt_pending_ns.load(std::memory_order_acquire);
+	if (pending == 0) {
+		m_interrupt_pending_ns.store(now, std::memory_order_release);
+	} else if (now - pending >= flush_ns) {
 		BufferFlush();
 	}
 }
@@ -575,6 +623,34 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 	}
 
 	(void)poll;
+	if (m_pipe_on && m_drain_lite && !GpuPipeline::OnBack()) {
+		const uint64_t folded = Kernel::AddressFold::Fold(reinterpret_cast<uint64_t>(addr));
+		const bool     gpu_mod = m_renderer.GetBufferCache().IsRegionGpuModified(folded, sizeof(T));
+		uint64_t       qval    = 0;
+		const auto     qstate  = gpu_mod ? GpuPipeline::PendingWriteQuery::Unknown
+		                                 : GpuPipeline::QueryPendingWrite(folded, sizeof(T), qval);
+		if (!gpu_mod) {
+			if (qstate == GpuPipeline::PendingWriteQuery::None) {
+				if (TestWaitRegMemValue(*addr, ref, mask, func)) {
+					return;
+				}
+				// No GPU-modified bytes and no queued Back write overlaps `addr`: draining Back cannot
+				// change `*addr` (the waking write comes from another queue or guest CPU). Suspend
+				// directly so Front switches to the next runnable queue with zero drain stall.
+				PipelineProbe::OnWaitRegMemBlocked();
+				SuspendPm4();
+				return;
+			}
+			if (qstate == GpuPipeline::PendingWriteQuery::ExactValue &&
+			    TestWaitRegMemValue(static_cast<T>(qval), ref, mask, func)) {
+				return;
+			}
+		}
+		GpuPipeline::DrainForFront(GpuPipeline::DrainCause::Packet,
+		                           sizeof(T) == sizeof(uint32_t) ? Pm4::IT_WAIT_REG_MEM
+		                                                         : Pm4::IT_WAIT_REG_MEM_64);
+		m_renderer.GetBufferCache().StampPendingWrites();
+	}
 	if (!TestWaitRegMemValue(*addr, ref, mask, func)) {
 		PipelineProbe::OnWaitRegMemBlocked();
 		SuspendPm4();
@@ -606,6 +682,30 @@ void CommandProcessor::WriteData(uint32_t* dst, const uint32_t* src, uint32_t dw
 	// Completion labels can be reused immediately; memcpy may write a destination twice.
 	const auto ds_address=Kernel::AddressFold::Fold(reinterpret_cast<uint64_t>(dst));
 	const uint64_t ds_bytes=write_one_address?4:static_cast<uint64_t>(dw_num)*4;
+	if (m_pipe_on && m_drain_lite && !GpuPipeline::OnBack()) {
+		std::vector<uint32_t> inline_words(src, src + dw_num);
+		GpuPipeline::PendingWriteTicket pending_writes {};
+		if (write_one_address) {
+			pending_writes.AddImmediateRange(ds_address, 4u, src[dw_num - 1u]);
+		} else if (dw_num == 1u) {
+			pending_writes.AddImmediateRange(ds_address, 4u, src[0]);
+		} else if (dw_num == 2u) {
+			pending_writes.AddImmediateRange(ds_address, 8u,
+			                                 (uint64_t {src[1]} << 32u) | uint64_t {src[0]});
+		} else {
+			pending_writes.AddRange(ds_address, ds_bytes);
+		}
+		QueueRecord([this, dst, words = std::move(inline_words), write_control, ds_address,
+		             ds_bytes, pending_writes](CommandBuffer&) mutable {
+			struct PendingGuard {
+				GpuPipeline::PendingWriteTicket& ticket;
+				~PendingGuard() { ticket.Release(); }
+			} pending_guard {pending_writes};
+			m_renderer.GetBufferCache().PrepareCpuWriteOnBack(ds_address, ds_bytes);
+			WriteData(dst, words.data(), static_cast<uint32_t>(words.size()), write_control);
+		});
+		return;
+	}
 	const bool ds_write=DemonsIndirectWitness::Matches(ds_address,ds_bytes);
 	if(ds_write)DemonsIndirectWitness::Mutation(ds_address,ds_bytes,"write_data");
 	auto* output = static_cast<volatile uint32_t*>(dst);
@@ -670,11 +770,7 @@ void CommandProcessor::DmaData(uint8_t engine, uint8_t dst_sel, uint8_t dst_cach
 	if (!decode_gds(dst_sel, dst_gds)) {
 		EXIT("unsupported dmaData destination selector 0x%02" PRIx8 "\n", dst_sel);
 	}
-	auto&      buffer_cache = m_renderer.GetBufferCache();
-	const bool idle_submit  = Config::IdleSubmitEnabled();
-	// Small enough to refill an idle GPU quickly, large enough that a submit's fixed cost
-	// (a few ms of driver time on Turnip/KGSL, on the submit thread) stays amortised.
-	const uint32_t kIdleSubmitMinWork = SubmitStats::IdleMinWork();
+	auto& buffer_cache = m_renderer.GetBufferCache();
 	if (src_sel == 2) {
 		buffer_cache.FillBuffer(
 		    dst_address_or_offset, num_bytes,
@@ -712,8 +808,8 @@ void GuestGpu::Enqueue(Submission submission) {
 	m_work_available.Signal();
 }
 
-bool GuestGpu::TryDeferFlush() {
-	if (!Config::SubmitCoalesceEnabled()) {
+bool GuestGpu::TryDeferFlush(bool complete) {
+	if (!complete || !Config::SubmitCoalesceEnabled()) {
 		return false;
 	}
 	const auto tick = m_renderer.GetCommandScheduler().CurrentTick();
@@ -726,7 +822,14 @@ bool GuestGpu::TryDeferFlush() {
 	}
 	{
 		Common::LockGuard lock(m_queue_mutex);
-		if (m_queues[0].empty() || m_queues[0].front().blocked) {
+		bool has_next = false;
+		for (const auto& queue: m_queues) {
+			if (!queue.empty() && !queue.front().blocked && FrameFencePassed(queue.front())) {
+				has_next = true;
+				break;
+			}
+		}
+		if (!has_next) {
 			return false;
 		}
 	}
@@ -742,6 +845,15 @@ void GuestGpu::FlushDeferred() {
 	}
 	m_flush_deferred = false;
 	m_deferred_count = 0;
+	if (m_renderer.GetCommandScheduler().CurrentTick() != m_deferred_tick) {
+		return;
+	}
+	if (m_gfx_cp->IsDrainLite()) {
+		m_gfx_cp->QueueBufferFlush();
+		return;
+	}
+	GpuPipeline::DrainForFront(GpuPipeline::DrainCause::EndOfStream);
+	m_renderer.GetBufferCache().StampPendingWrites();
 	if (m_renderer.GetCommandScheduler().CurrentTick() != m_deferred_tick) {
 		return;
 	}
@@ -781,9 +893,16 @@ bool GuestGpu::HasRunnableWork() {
 void GuestGpu::WaitForIdle() {
 	EXIT_IF(IsGpuThread() || CommandScheduler::InDeferredOperation());
 	const Common::PerfStats::ScopedWait wait_timing(Common::PerfStats::Wait::GuestIdle);
-	Common::LockGuard lock(m_queue_mutex);
-	while (m_processing || !m_commands.empty() || m_submission_count != 0) {
-		m_idle.Wait(&m_queue_mutex);
+	bool stopping = false;
+	{
+		Common::LockGuard lock(m_queue_mutex);
+		while (m_processing || !m_commands.empty() || m_submission_count != 0) {
+			m_idle.Wait(&m_queue_mutex);
+		}
+		stopping = m_stopping;
+	}
+	if (!stopping && GpuPipeline::BackIfCreated() != nullptr) {
+		SendCommandSync([] {});
 	}
 }
 
@@ -803,11 +922,7 @@ static void PollSrtMemo() {
 	ResourceMemo::SetRebase(LiveKnobs::Int("memo_rebase", rebase_start ? 1 : 0) != 0);
 	ResourceMemo::SetSlots(static_cast<size_t>(
 	    std::max<int64_t>(LiveKnobs::Int("memo_slots", static_cast<int64_t>(ResourceMemo::SlotsStartValue())), 1)));
-	static const bool ds_perf = [] {
-	    const char* v = std::getenv("KYTY_DS_PERF");
-	    return v && v[0] == '1' && v[1] == '\0';
-	}();
-	if (!Common::PerfStats::Enabled() && !ds_perf) return;
+	if (!Common::PerfStats::Enabled()) return;
 	static int64_t last_ns = 0;
 	const auto     now_ns  = Common::PerfStats::Detail::MonotonicNs();
 	if (now_ns - last_ns < 1'000'000'000) return;
@@ -820,14 +935,7 @@ static void PollSrtMemo() {
 	              static_cast<unsigned long long>(stats.misses), static_cast<unsigned long long>(stats.stale),
 	              static_cast<unsigned long long>(stats.uncached), static_cast<unsigned long long>(stats.evicted),
 	              static_cast<unsigned long long>(stats.rebased), static_cast<unsigned long long>(stats.rebase_fail));
-	if (ds_perf) Log::WriteToConsoleAndLog(std::string(line) + "\n");
-	else Common::PerfStats::EmitLine(line);
-	if (ds_perf) {
-		std::snprintf(line, sizeof(line), "[DS_MEMO_ADMISSION] skips=%llu cooldown_skips=%llu cooldown_hits=%llu retained=%llu",
-		    static_cast<unsigned long long>(stats.admission_skips), static_cast<unsigned long long>(stats.cooldown_skips),
-		    static_cast<unsigned long long>(stats.cooldown_hits), static_cast<unsigned long long>(stats.retained));
-		Log::WriteToConsoleAndLog(std::string(line) + "\n");
-	}
+	Common::PerfStats::EmitLine(line);
 	if (stats.rebase_fail != 0) {
 		const auto why = ShaderRecompiler::IR::TakeRebaseFailures();
 		std::snprintf(line, sizeof(line),
@@ -835,10 +943,8 @@ static void PollSrtMemo() {
 		              static_cast<unsigned long long>(why[0]), static_cast<unsigned long long>(why[1]),
 		              static_cast<unsigned long long>(why[2]), static_cast<unsigned long long>(why[3]),
 		              static_cast<unsigned long long>(why[4]));
-		if (ds_perf) Log::WriteToConsoleAndLog(std::string(line) + "\n");
-		else Common::PerfStats::EmitLine(line);
+		Common::PerfStats::EmitLine(line);
 	}
-	if (!Common::PerfStats::Enabled()) return;
 	if (const auto report = ResourceMemo::TakeMissReport(); !report.empty()) {
 		Common::PerfStats::EmitLine("[perf-memo] misses " + report);
 	}
@@ -850,6 +956,11 @@ void GuestGpu::ThreadRun(void* data) {
 	KYTY_PROFILER_THREAD("Thread_Gpu");
 	g_gpu_thread = true;
 	NoteGpuThreadPointer(true);
+#if defined(__linux__)
+	Common::FastTls::RegisterPm4Thread(static_cast<uint32_t>(::syscall(SYS_gettid)));
+#else
+	Common::FastTls::RegisterPm4Thread(1u);
+#endif
 	g_gpu_state  = gpu;
 	Common::PerfStats::SetGpuThread();
 	Common::PerfStats::SampleThisThreadWallClock();
@@ -873,8 +984,20 @@ void GuestGpu::ThreadRun(void* data) {
 			static const bool guest_rb_start = BufferCache::GuestReadWaitStartValue();
 			BufferCache::SetGuestReadWait(LiveKnobs::Int("guest_rb", guest_rb_start ? 1 : 0) != 0);
 		}
-		if (gpu->m_flush_deferred && !gpu->HasRunnableWork()) {
-			gpu->FlushDeferred();
+		if (!gpu->HasRunnableWork()) {
+			if (gpu->m_flush_deferred) {
+				gpu->FlushDeferred();
+			} else {
+				bool pending_irq = gpu->m_gfx_cp->TakePendingInterruptFlush();
+				for (auto& cp : gpu->m_compute_cp) {
+					if (cp && cp->TakePendingInterruptFlush()) {
+						pending_irq = true;
+					}
+				}
+				if (pending_irq) {
+					gpu->m_gfx_cp->QueueBufferFlush();
+				}
+			}
 		}
 		{
 			Common::LockGuard lock(gpu->m_queue_mutex);
@@ -918,6 +1041,20 @@ void GuestGpu::ThreadRun(void* data) {
 				}
 				if (selected_queue < 0) {
 					gpu->m_processing = false;
+					if (GpuPipeline::Enabled() && !GpuPipeline::Back().Idle()) {
+						// Every guest queue is suspended; drain Back outside the queue lock so any
+						// queued completion write becomes visible before sleeping.
+						gpu->m_queue_mutex.Unlock();
+						GpuPipeline::DrainForFront(GpuPipeline::DrainCause::Suspend);
+						gpu->m_renderer.GetBufferCache().StampPendingWrites();
+						gpu->m_queue_mutex.Lock();
+						for (auto& queue: gpu->m_queues) {
+							if (!queue.empty()) {
+								queue.front().blocked = false;
+							}
+						}
+						continue;
+					}
 					{
 						const Common::PerfStats::ScopedWait wait_timing(Common::PerfStats::Wait::GpuBlocked);
 						const UfcPerf::Scoped measured(UfcPerf::Site::GpuQueueBlocked);
@@ -940,9 +1077,11 @@ void GuestGpu::ThreadRun(void* data) {
 			}
 		}
 		if (should_stop) {
+			GpuPipeline::DrainForFront(GpuPipeline::DrainCause::EndOfStream);
 			gpu->m_gfx_cp->BufferWait();
 			g_gpu_state  = nullptr;
 			g_gpu_thread = false;
+			Common::FastTls::UnregisterPm4Thread();
 			NoteGpuThreadPointer(false);
 			return;
 		}
@@ -952,6 +1091,8 @@ void GuestGpu::ThreadRun(void* data) {
 			{
 				const Common::PerfStats::ScopedWait wait_timing(Common::PerfStats::Wait::GpuSyncCommand);
 				ProcessWatchdog::SetPhase(ProcessWatchdog::Phase::SyncCommand);
+				GpuPipeline::DrainForFront(GpuPipeline::DrainCause::SyncCommand);
+				gpu->m_renderer.GetBufferCache().StampPendingWrites();
 				command();
 				ProcessWatchdog::SetPhase(ProcessWatchdog::Phase::Idle);
 			}
@@ -1015,7 +1156,13 @@ bool GuestGpu::Process(Submission& submission) {
 		cp.SetFlip({});
 	}
 
-	cp.BufferInit();
+	if (submission.type == SubmissionType::Graphics || submission.type == SubmissionType::Compute) {
+		cp.BufferInitForFront();
+	} else {
+		GpuPipeline::DrainForFront(GpuPipeline::DrainCause::EndOfStream);
+		m_renderer.GetBufferCache().StampPendingWrites();
+		cp.BufferInit();
+	}
 	bool complete = true;
 
 	switch (submission.type) {
@@ -1043,8 +1190,8 @@ bool GuestGpu::Process(Submission& submission) {
 					break;
 				}
 			}
-			if (progressed && !TryDeferFlush()) {
-				cp.BufferFlush();
+			if (progressed && !TryDeferFlush(complete)) {
+				cp.QueueBufferFlush();
 				m_flush_deferred = false;
 				m_deferred_count = 0;
 			}
@@ -1066,8 +1213,10 @@ bool GuestGpu::Process(Submission& submission) {
 			}
 			complete = cp.Process(submission.command_execution, submission.commands) ==
 			           Pm4ProcessResult::Complete;
-			if (submission.command_execution.MadeProgress()) {
-				cp.BufferFlush();
+			if (submission.command_execution.MadeProgress() && !TryDeferFlush(complete)) {
+				cp.QueueBufferFlush();
+				m_flush_deferred = false;
+				m_deferred_count = 0;
 			}
 			break;
 		}
@@ -1302,8 +1451,31 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			     total_dw - remaining_dw, packet_header);
 		}
 
-		const bool inline_packet =
+		bool inline_packet =
 		    m_pipe_on && !FrontOnlyPackets::IsPipelined(opcode, KYTY_PM4_R(packet_header), m_drain_lite);
+		if (inline_packet && m_drain_lite) {
+			if (opcode == Pm4::IT_EVENT_WRITE && remaining_dw > 1u &&
+			    (packet[1] & 0x3fu) != 0x39u) {
+				// All non-0x39 IT_EVENT_WRITE events (partial flushes / cache writebacks) are pure
+				// no-ops in TriggerEvent; draining Back here stalled Front ~1,650x/s for nothing.
+				inline_packet = false;
+			} else if (opcode == Pm4::IT_NOP && KYTY_PM4_R(packet_header) == Pm4::R_RELEASE_MEM &&
+			           remaining_dw >= 8u && packet_header == 0xc0061060u &&
+			           ((packet[2] >> 29u) & 0x7u) != 5u) {
+				// Non-GDS R_RELEASE_MEM (data_sel 0,1,2,3): either a pure cache-flush no-op or
+				// queued onto Back via TryQueueReleaseMem in strict command-stream order.
+				inline_packet = false;
+			} else if (opcode == Pm4::IT_NOP && KYTY_PM4_R(packet_header) == Pm4::R_DISPATCH_RESET) {
+				// CommandProcessor::Reset() updates only Front's live register/index/const_ram state.
+				inline_packet = false;
+			} else if ((opcode == Pm4::IT_DISPATCH_INDIRECT && !m_fan_on) ||
+			           opcode == Pm4::IT_WRITE_DATA || opcode == Pm4::IT_WAIT_REG_MEM ||
+			           opcode == Pm4::IT_WAIT_REG_MEM_64) {
+				// IT_DISPATCH_INDIRECT prefetches on Front and queues onto Back; IT_WRITE_DATA queues
+				// with a ranged PendingWriteTicket; IT_WAIT_REG_MEM drains only on overlap/miss.
+				inline_packet = false;
+			}
+		}
 		if (inline_packet) {
 			// The record thread is idle from here until the next queued item: stamp what it and
 			// the previous inline packet acquired, as the unpipelined loop does per packet.
@@ -1335,6 +1507,40 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		}
 		ProcessWatchdog::SetPhase(ProcessWatchdog::Phase::Process);
 		Common::PerfStats::SetPm4Opcode(0);
+		switch (opcode) {
+			case Pm4::IT_SET_SH_REG:
+			case Pm4::IT_SET_SH_REG_INDIRECT:
+			case Pm4::IT_INDEX_BASE:
+			case Pm4::IT_INDEX_BUFFER_SIZE:
+			case Pm4::IT_INDEX_TYPE:
+			case Pm4::IT_NUM_INSTANCES:
+			case Pm4::IT_SET_BASE:
+			case Pm4::IT_DRAW_INDEX_2:
+			case Pm4::IT_DRAW_INDEX_OFFSET_2:
+			case Pm4::IT_DRAW_INDEX_AUTO:
+			case Pm4::IT_DRAW_INDIRECT:
+			case Pm4::IT_DRAW_INDEX_INDIRECT:
+			case Pm4::IT_DRAW_INDIRECT_MULTI:
+			case Pm4::IT_DRAW_INDEX_INDIRECT_MULTI:
+			case Pm4::IT_DISPATCH_DIRECT:
+			case Pm4::IT_DISPATCH_INDIRECT:
+			case Pm4::IT_INDIRECT_BUFFER:
+			case Pm4::IT_ACQUIRE_MEM: break;
+			case Pm4::IT_SET_CONTEXT_REG:
+			case Pm4::IT_SET_CONTEXT_REG_INDIRECT: ++m_ctx_gen; break;
+			case Pm4::IT_SET_UCONFIG_REG:
+			case Pm4::IT_SET_UCONFIG_REG_INDEX:
+			case Pm4::IT_SET_UCONFIG_REG_INDIRECT: ++m_ucfg_gen; break;
+			case Pm4::IT_NOP:
+				if (KYTY_PM4_R(packet_header) == Pm4::R_CONTEXT_STATE) {
+					++m_ctx_gen;
+				}
+				break;
+			default:
+				++m_ctx_gen;
+				++m_ucfg_gen;
+				break;
+		}
 		EXIT_IF(packet_dw > remaining_dw);
         if(p8_packet){
             const uint32_t skip_begin=std::min(p8_declared,packet_dw);
@@ -1350,8 +1556,10 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			PublishWalkView();
 		}
 		if (execution.m_suspended) {
-			GpuPipeline::DrainForFront(GpuPipeline::DrainCause::Suspend);
-			buffer_cache.StampPendingWrites();
+			if (!(m_pipe_on && m_drain_lite && !m_fan_on)) {
+				GpuPipeline::DrainForFront(GpuPipeline::DrainCause::Suspend);
+				buffer_cache.StampPendingWrites();
+			}
 			return;
 		}
 		cursor.offset_dw += packet_dw;
@@ -1367,8 +1575,10 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			execution.m_next_buffer = {};
 		}
 	}
-	GpuPipeline::DrainForFront(GpuPipeline::DrainCause::EndOfStream);
-	buffer_cache.StampPendingWrites();
+	if (!(m_pipe_on && m_drain_lite && !m_fan_on)) {
+		GpuPipeline::DrainForFront(GpuPipeline::DrainCause::EndOfStream);
+		buffer_cache.StampPendingWrites();
+	}
 	if (m_fan_on) {
 		// Every job of this stream is consumed: no live view is older than the one published now.
 		PublishWalkView();
@@ -1482,18 +1692,35 @@ void CommandProcessor::DrawIndex(DrawIndexArgs args) {
 		const auto prefetch = [&] {
 			const Common::PerfStats::ScopedWait walk(Common::PerfStats::Wait::GpuPipeWalk);
 			// KYTY_GPU_FAN: program requests submit walk jobs into the item instead of walking.
-			const WalkFan::ScopedList sink(WalkFan::t_walk_sink, m_fan_on ? &item->walks : nullptr);
+			const WalkFan::ScopedList sink(WalkFan::WalkSinkSlot(), m_fan_on ? &item->walks : nullptr);
 			return m_renderer.GetRenderExecutor().PrefetchDraw(
 			    CurrentBuffer(), true, args.index_count, args.instance_count, item->shaders);
 		}();
 		if (prefetch != GpuPipeline::Prefetch::Inline) {
 			item->prepared = !m_fan_on && prefetch == GpuPipeline::Prefetch::Prepared;
-			QueueRecord([this, item, args, fan = m_fan_on, submit_id = m_submit_id](CommandBuffer& buffer) {
+			GpuPipeline::PendingWriteTicket pending_writes {};
+			if (!item->prepared) {
+				pending_writes.AddUnbounded();
+			} else {
+				item->shaders.CollectPendingWrites(pending_writes);
+			}
+			QueueRecord([this, item = std::move(item), args, fan = m_fan_on, submit_id = m_submit_id,
+			             pending_writes](CommandBuffer& buffer) mutable {
+				struct PendingGuard {
+					BufferCache&                     cache;
+					GpuPipeline::PendingWriteTicket& ticket;
+					~PendingGuard() {
+						if (ticket.Active()) {
+							cache.StampPendingWrites();
+							ticket.Release();
+						}
+					}
+				} pending_guard {m_renderer.GetBufferCache(), pending_writes};
 				const GpuPipeline::RegisterSnapshotScope registers(item->registers);
-				const WalkFan::ScopedList prewalk(WalkFan::t_prewalk, fan ? &item->walks : nullptr);
-				GpuPipeline::t_prepared_draw = item->prepared ? &item->shaders : nullptr;
+				const WalkFan::ScopedList prewalk(WalkFan::PrewalkSlot(), fan ? &item->walks : nullptr);
+				GpuPipeline::g_back_prepared_draw = item->prepared ? &item->shaders : nullptr;
 				m_renderer.GetRenderExecutor().DrawIndex(submit_id, buffer, args);
-				GpuPipeline::t_prepared_draw = nullptr;
+				GpuPipeline::g_back_prepared_draw = nullptr;
 			});
 			return;
 		}
@@ -1502,27 +1729,37 @@ void CommandProcessor::DrawIndex(DrawIndexArgs args) {
 	m_renderer.GetRenderExecutor().DrawIndex(m_submit_id, CurrentBuffer(), args);
 }
 
-// KYTY_GPU_PIPELINE: a new queued item with a copy of the live register blocks.
+// KYTY_GPU_PIPELINE: a pooled queued item with a snapshot of the live register blocks.
 template <typename Item>
-std::shared_ptr<Item> CommandProcessor::MakePipeItem() {
+GpuPipeline::PooledItemPtr<Item> CommandProcessor::MakePipeItem() {
 	const Common::PerfStats::ScopedWait copy(Common::PerfStats::Wait::GpuPipeCopy);
 	static GpuPipeline::RegisterSnapshotCache snapshots; // the GPU thread (front) only
-	return std::make_shared<Item>(snapshots.Take(CurrentBuffer()));
+	return GpuPipeline::PipeItemPool<Item>::Instance().Acquire(
+	    snapshots.Take(CurrentBuffer(), m_ctx_gen, m_ucfg_gen, m_sh_gen));
 }
 
 // KYTY_GPU_PIPELINE: queues a record job for the current item, then lets the record thread stamp
 // the writes it acquired and run the idle-submit check, as ProcessPm4 does per packet otherwise.
-void CommandProcessor::QueueRecord(Common::UniqueFunction<void, CommandBuffer&>&& record) {
-	GpuPipeline::Back().Enqueue([this, record = std::move(record),
-        p8_packet=DemonsP8Capture::current_packet]() mutable {
+template <typename Fn>
+void CommandProcessor::QueueRecord(Fn&& record) {
+	GpuPipeline::Back().Enqueue([this, record = std::forward<Fn>(record),
+        p8_packet=DemonsP8Capture::CurrentPacketFast()]() mutable {
         const DemonsP8Capture::PacketScope p8_scope(p8_packet);
 		auto& scheduler = GetScheduler();
+		if (!scheduler.Recording()) {
+			scheduler.BeginCommand();
+		}
 		record(scheduler.Current());
 		m_renderer.GetBufferCache().StampPendingWrites();
 		PublishWalkView();
-		const uint32_t kIdleSubmitMinWork = SubmitStats::IdleMinWork();
-		if (Config::IdleSubmitEnabled() && scheduler.Active() &&
-		    scheduler.GpuStarved(kIdleSubmitMinWork)) {
+		if (m_renderer.GetBufferCache().ShouldLeadReadbackSubmit()) {
+			UfcPerf::NoteReadbackLeadSubmit();
+			if (scheduler.Active() && scheduler.Recording()) {
+				BufferFlush();
+			}
+		} else if (const uint32_t kIdleSubmitMinWork = SubmitStats::IdleMinWork();
+		           Config::IdleSubmitEnabled() && scheduler.Active() &&
+		           scheduler.GpuStarved(kIdleSubmitMinWork)) {
 			Common::PerfStats::Count(Common::PerfStats::Counter::IdleSubmits);
 			UfcPerf::NoteIdleSubmit();
 			scheduler.Flush();
@@ -1562,6 +1799,46 @@ static void PatchIndirectDrawOffsets(CommandProcessor& cp, IndirectDrawRegisters
 	write(registers.draw_index, draw_index);
 }
 
+bool CommandProcessor::TryQueueIndirectDrawOnGpu(const IndirectDrawArgs& args) {
+	auto item = MakePipeItem<GpuPipeline::DrawItem>();
+	const auto prefetch = [&] {
+		const Common::PerfStats::ScopedWait walk(Common::PerfStats::Wait::GpuPipeWalk);
+		const WalkFan::ScopedList sink(WalkFan::WalkSinkSlot(), m_fan_on ? &item->walks : nullptr);
+		return m_renderer.GetRenderExecutor().PrefetchDrawIndirect(CurrentBuffer(), args,
+		                                                           item->shaders);
+	}();
+	if (prefetch == GpuPipeline::Prefetch::Inline) {
+		return false;
+	}
+	item->prepared = !m_fan_on && prefetch == GpuPipeline::Prefetch::Prepared;
+	GpuPipeline::PendingWriteTicket pending_writes {};
+	if (!item->prepared) {
+		pending_writes.AddUnbounded();
+	} else {
+		item->shaders.CollectPendingWrites(pending_writes);
+	}
+	QueueRecord([this, item = std::move(item), args, fan = m_fan_on, submit_id = m_submit_id,
+	             pending_writes](CommandBuffer& buffer) mutable {
+		struct PendingGuard {
+			BufferCache&                     cache;
+			GpuPipeline::PendingWriteTicket& ticket;
+			~PendingGuard() {
+				if (ticket.Active()) {
+					cache.StampPendingWrites();
+					ticket.Release();
+				}
+			}
+		} pending_guard {m_renderer.GetBufferCache(), pending_writes};
+		const GpuPipeline::RegisterSnapshotScope registers(item->registers);
+		const WalkFan::ScopedList prewalk(WalkFan::PrewalkSlot(), fan ? &item->walks : nullptr);
+		GpuPipeline::g_back_prepared_draw = item->prepared ? &item->shaders : nullptr;
+		const bool ok = m_renderer.GetRenderExecutor().DrawIndirect(submit_id, buffer, args);
+		GpuPipeline::g_back_prepared_draw = nullptr;
+		EXIT_IF(!ok);
+	});
+	return true;
+}
+
 void CommandProcessor::DrawIndirect(uint32_t data_offset, IndirectDrawRegisters registers,
                                     uint32_t draw_initiator, bool indexed) {
 	const auto args_size = indexed ? sizeof(DrawIndexedIndirectArgs) : sizeof(DrawIndirectArgs);
@@ -1580,6 +1857,9 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 	                         registers, indexed)) {
 		Common::PerfStats::Count(Common::PerfStats::Counter::IndirectDrawsGpu);
 		return;
+	}
+	if (m_pipe_on) {
+		GpuPipeline::DrainForFront(GpuPipeline::DrainCause::InlineDraw);
 	}
 	Common::PerfStats::Count(Common::PerfStats::Counter::IndirectDrawsCpu);
 	PipelineProbe::OnDrain(PipelineProbe::Drain::IndirectCpu);
@@ -1647,7 +1927,7 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 		// draw on the record thread; reacquire its ownership before the
 		// next original CP load and before the final collection.
 		if(m_pipe_on){
-			GpuPipeline::DrainForFront(GpuPipeline::DrainCause::Other);
+			GpuPipeline::DrainForFront(GpuPipeline::DrainCause::Other, 18u);
 			m_renderer.GetBufferCache().StampPendingWrites();
 		}
 		return DemonsIndirectWitnessPolicy::FrontReferenceReady(
@@ -1951,6 +2231,7 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_group_y,
                                       uint32_t thread_group_z, uint32_t mode) {
 	m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
+	++m_sh_gen;
 	ProcessWatchdog::OnDraw(3, thread_group_x * thread_group_y * thread_group_z, 1,
 	                        m_sh_ctx.GetCs().cs_regs.data_addr);
 
@@ -1981,21 +2262,38 @@ void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_g
 			auto item = MakePipeItem<GpuPipeline::DispatchItem>();
 			const auto prefetch = [&] {
 				const Common::PerfStats::ScopedWait walk(Common::PerfStats::Wait::GpuPipeWalk);
-				const WalkFan::ScopedList sink(WalkFan::t_walk_sink, m_fan_on ? &item->walks : nullptr);
+				const WalkFan::ScopedList sink(WalkFan::WalkSinkSlot(), m_fan_on ? &item->walks : nullptr);
 				return m_renderer.GetRenderExecutor().PrefetchDispatchDirect(
 				    CurrentBuffer(), thread_group_x, thread_group_y, thread_group_z, mode,
 				    async_compute, item->compute);
 			}();
 			item->prepared = !m_fan_on && prefetch == GpuPipeline::Prefetch::Prepared;
-			QueueRecord([this, item, thread_group_x, thread_group_y, thread_group_z, mode,
-			             async_compute, fan = m_fan_on, submit_id = m_submit_id](CommandBuffer& buffer) {
+			GpuPipeline::PendingWriteTicket pending_writes {};
+			if (!item->prepared) {
+				pending_writes.AddUnbounded();
+			} else {
+				item->compute.CollectPendingWrites(pending_writes);
+			}
+			QueueRecord([this, item = std::move(item), thread_group_x, thread_group_y, thread_group_z, mode,
+			             async_compute, fan = m_fan_on, submit_id = m_submit_id,
+			             pending_writes](CommandBuffer& buffer) mutable {
+				struct PendingGuard {
+					BufferCache&                     cache;
+					GpuPipeline::PendingWriteTicket& ticket;
+					~PendingGuard() {
+						if (ticket.Active()) {
+							cache.StampPendingWrites();
+							ticket.Release();
+						}
+					}
+				} pending_guard {m_renderer.GetBufferCache(), pending_writes};
 				const GpuPipeline::RegisterSnapshotScope registers(item->registers);
-				const WalkFan::ScopedList prewalk(WalkFan::t_prewalk, fan ? &item->walks : nullptr);
-				GpuPipeline::t_prepared_compute = item->prepared ? &item->compute : nullptr;
+				const WalkFan::ScopedList prewalk(WalkFan::PrewalkSlot(), fan ? &item->walks : nullptr);
+				GpuPipeline::g_back_prepared_compute = item->prepared ? &item->compute : nullptr;
 				m_renderer.GetRenderExecutor().DispatchDirect(submit_id, buffer, thread_group_x,
 				                                              thread_group_y, thread_group_z, mode,
 				                                              async_compute);
-				GpuPipeline::t_prepared_compute = nullptr;
+				GpuPipeline::g_back_prepared_compute = nullptr;
 			});
 			return;
 		}
@@ -2007,8 +2305,49 @@ void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_g
 void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 	EXIT_NOT_IMPLEMENTED(args_addr == 0 || (args_addr & 3u) != 0);
 	m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
+	++m_sh_gen;
+	const bool async_compute = IsAsyncComputeQueue();
+	if (m_pipe_on && !m_fan_on) {
+		auto item = MakePipeItem<GpuPipeline::DispatchItem>();
+		const auto prefetch = [&] {
+			const Common::PerfStats::ScopedWait walk(Common::PerfStats::Wait::GpuPipeWalk);
+			return m_renderer.GetRenderExecutor().PrefetchDispatchIndirect(
+			    CurrentBuffer(), args_addr, mode, async_compute, item->compute);
+		}();
+		if (prefetch != GpuPipeline::Prefetch::Inline) {
+			item->prepared = prefetch == GpuPipeline::Prefetch::Prepared;
+			if (item->prepared && item->compute.omitted_empty) {
+				return;
+			}
+			GpuPipeline::PendingWriteTicket pending_writes {};
+			if (item->prepared) {
+				item->compute.CollectPendingWrites(pending_writes);
+			}
+			QueueRecord([this, item = std::move(item), args_addr, mode, async_compute,
+			             submit_id = m_submit_id, pending_writes](CommandBuffer& buffer) mutable {
+				struct PendingGuard {
+					BufferCache&                     cache;
+					GpuPipeline::PendingWriteTicket& ticket;
+					~PendingGuard() {
+						if (ticket.Active()) {
+							cache.StampPendingWrites();
+							ticket.Release();
+						}
+					}
+				} pending_guard {m_renderer.GetBufferCache(), pending_writes};
+				const GpuPipeline::RegisterSnapshotScope registers(item->registers);
+				GpuPipeline::g_back_prepared_compute = item->prepared ? &item->compute : nullptr;
+				m_renderer.GetRenderExecutor().DispatchIndirect(submit_id, buffer, args_addr, mode,
+				                                                async_compute);
+				GpuPipeline::g_back_prepared_compute = nullptr;
+			});
+			return;
+		}
+		GpuPipeline::DrainForFront(GpuPipeline::DrainCause::Packet, Pm4::IT_DISPATCH_INDIRECT);
+		m_renderer.GetBufferCache().StampPendingWrites();
+	}
 	m_renderer.GetRenderExecutor().DispatchIndirect(m_submit_id, CurrentBuffer(), args_addr, mode,
-	                                                IsAsyncComputeQueue());
+	                                                async_compute);
 }
 
 void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {
@@ -2020,18 +2359,35 @@ void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {
 		auto item = MakePipeItem<GpuPipeline::DrawItem>();
 		const auto prefetch = [&] {
 			const Common::PerfStats::ScopedWait walk(Common::PerfStats::Wait::GpuPipeWalk);
-			const WalkFan::ScopedList sink(WalkFan::t_walk_sink, m_fan_on ? &item->walks : nullptr);
+			const WalkFan::ScopedList sink(WalkFan::WalkSinkSlot(), m_fan_on ? &item->walks : nullptr);
 			return m_renderer.GetRenderExecutor().PrefetchDraw(
 			    CurrentBuffer(), false, args.vertex_count, args.instance_count, item->shaders);
 		}();
 		if (prefetch != GpuPipeline::Prefetch::Inline) {
 			item->prepared = !m_fan_on && prefetch == GpuPipeline::Prefetch::Prepared;
-			QueueRecord([this, item, args, fan = m_fan_on, submit_id = m_submit_id](CommandBuffer& buffer) {
+			GpuPipeline::PendingWriteTicket pending_writes {};
+			if (!item->prepared) {
+				pending_writes.AddUnbounded();
+			} else {
+				item->shaders.CollectPendingWrites(pending_writes);
+			}
+			QueueRecord([this, item = std::move(item), args, fan = m_fan_on, submit_id = m_submit_id,
+			             pending_writes](CommandBuffer& buffer) mutable {
+				struct PendingGuard {
+					BufferCache&                     cache;
+					GpuPipeline::PendingWriteTicket& ticket;
+					~PendingGuard() {
+						if (ticket.Active()) {
+							cache.StampPendingWrites();
+							ticket.Release();
+						}
+					}
+				} pending_guard {m_renderer.GetBufferCache(), pending_writes};
 				const GpuPipeline::RegisterSnapshotScope registers(item->registers);
-				const WalkFan::ScopedList prewalk(WalkFan::t_prewalk, fan ? &item->walks : nullptr);
-				GpuPipeline::t_prepared_draw = item->prepared ? &item->shaders : nullptr;
+				const WalkFan::ScopedList prewalk(WalkFan::PrewalkSlot(), fan ? &item->walks : nullptr);
+				GpuPipeline::g_back_prepared_draw = item->prepared ? &item->shaders : nullptr;
 				m_renderer.GetRenderExecutor().DrawAuto(submit_id, buffer, args);
-				GpuPipeline::t_prepared_draw = nullptr;
+				GpuPipeline::g_back_prepared_draw = nullptr;
 			});
 			return;
 		}
@@ -2042,7 +2398,13 @@ void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {
 
 void CommandProcessor::WaitFlipDone(uint32_t video_out_handle, uint32_t display_buffer_index) {
 	const Common::PerfStats::ScopedWait wait_timing(Common::PerfStats::Wait::GpuFlipDone);
-	BufferFlush();
+	if (!GpuPipeline::OnBack()) {
+		GpuPipeline::DrainForFront(GpuPipeline::DrainCause::EndOfStream);
+		m_renderer.GetBufferCache().StampPendingWrites();
+	}
+	if (GetScheduler().HasRecordedWork()) {
+		BufferFlush();
+	}
 
 	m_renderer.GetVideoOut().WaitFlipDone(static_cast<int>(video_out_handle),
 	                                      static_cast<int>(display_buffer_index));
@@ -2245,6 +2607,73 @@ void CommandProcessor::WriteAtEndOfPipe64(uint32_t cache_policy, uint32_t event_
 	                 interrupt_context_id);
 }
 
+bool CommandProcessor::TryQueueReleaseMem(uint32_t cache_policy, uint32_t event_write_dest,
+                                          uint32_t eop_event_type, uint32_t cache_action,
+                                          uint32_t event_index, uint32_t event_write_source,
+                                          void* dst_gpu_addr, uint64_t value,
+                                          uint32_t interrupt_selector,
+                                          uint32_t interrupt_context_id, bool is_64,
+                                          bool flush_after, bool interrupt_only) {
+	if (!m_pipe_on || !m_drain_lite || GpuPipeline::OnBack()) {
+		return false;
+	}
+	if (interrupt_only) {
+		switch (interrupt_selector) {
+			case 0x00:
+			case 0x03: return true; // pure GPU cache-flush no-op
+			case 0x01:
+			case 0x02:
+			case 0x04:
+				QueueRecord([this, interrupt_context_id](CommandBuffer&) {
+					TriggerEopEventAtEndOfPipe(interrupt_context_id);
+					FlushForInterrupt();
+				});
+				return true;
+			default: return false;
+		}
+	}
+	GpuPipeline::PendingWriteTicket pending_writes {};
+	if (dst_gpu_addr != nullptr) {
+		const uint64_t folded =
+		    Kernel::AddressFold::Fold(reinterpret_cast<uint64_t>(dst_gpu_addr));
+		const bool skips_write = (interrupt_selector == 0x01 && !IsAsyncComputeQueue());
+		if (!skips_write && event_write_source == 0x02) {
+			pending_writes.AddImmediateRange(folded, is_64 ? 8u : 4u, value);
+		} else if (!skips_write && event_write_source == 0x01 && is_64) {
+			pending_writes.AddImmediateRange(folded, 4u, static_cast<uint32_t>(value));
+		} else {
+			pending_writes.AddRange(folded, is_64 ? 8u : 4u);
+		}
+	}
+	QueueRecord([this, cache_policy, event_write_dest, eop_event_type, cache_action, event_index,
+	             event_write_source, dst_gpu_addr, value, interrupt_selector, interrupt_context_id,
+	             is_64, flush_after, pending_writes](CommandBuffer&) mutable {
+		struct PendingGuard {
+			GpuPipeline::PendingWriteTicket& ticket;
+			~PendingGuard() { ticket.Release(); }
+		} pending_guard {pending_writes};
+		if (dst_gpu_addr != nullptr) {
+			const uint64_t folded =
+			    Kernel::AddressFold::Fold(reinterpret_cast<uint64_t>(dst_gpu_addr));
+			m_renderer.GetBufferCache().PrepareCpuWriteOnBack(folded, is_64 ? 8u : 4u);
+		}
+		if (is_64) {
+			WriteAtEndOfPipe64(cache_policy, event_write_dest, eop_event_type, cache_action,
+			                   event_index, event_write_source, dst_gpu_addr, value,
+			                   interrupt_selector, interrupt_context_id);
+		} else {
+			WriteAtEndOfPipe32(cache_policy, event_write_dest, eop_event_type, cache_action,
+			                   event_index, event_write_source, dst_gpu_addr,
+			                   static_cast<uint32_t>(value), interrupt_selector,
+			                   interrupt_context_id);
+		}
+		if (flush_after) {
+			FlushForInterrupt();
+		}
+	});
+	return true;
+}
+
 void CommandProcessor::TriggerEopEventAtEndOfPipe(uint32_t interrupt_context_id) {
 	(void)CurrentBuffer().Handle();
 	GetScheduler().DeferPriorityNotification(
@@ -2416,7 +2845,7 @@ void CommandProcessor::SynchronizeGpu() {
 	GetScheduler().Finish();
 }
 
-bool GuestGpu::IsGpuThread() noexcept {
+bool GuestGpu::IsGpuThreadSlow() noexcept {
 #if defined(__aarch64__)
 	const auto self = ThreadPointer();
 	for (const auto& slot: g_gpu_thread_pointers) {

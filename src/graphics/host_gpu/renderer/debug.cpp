@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/debug.h"
+#include "graphics/host_gpu/renderer/gpuPipelineItems.h"
 
 #include "common/assert.h"
 #include "common/common.h"
@@ -52,11 +53,6 @@ uint32_t render_target_first_bound_slot(const CommandBuffer& buffer) {
 	}
 
 	return 0;
-}
-
-bool graphics_debug_dump_enabled() {
-	return Config::GraphicsDebugDumpEnabled() &&
-	       Config::GetPrintfDirection() != Config::LogDirection::Silent;
 }
 
 void uc_print(const char* func, const HW::UserConfig& uc) {
@@ -597,12 +593,10 @@ static void AaCheck(const HW::AaSampleControl& c, const HW::AaConfig& cf) {
 	}
 }
 
-void LogDrawPhase(const char* draw_name, const char* phase) {
-	if (graphics_debug_dump_enabled()) {
-		static std::atomic<uint32_t> log_count {0};
-		if (log_count.fetch_add(1, std::memory_order_relaxed) < 1024) {
-			LOGF("DrawPhase: %s %s\n", draw_name, phase);
-		}
+void LogDrawPhaseSlow(const char* draw_name, const char* phase) {
+	static std::atomic<uint32_t> log_count {0};
+	if (log_count.fetch_add(1, std::memory_order_relaxed) < 1024) {
+		LOGF("DrawPhase: %s %s\n", draw_name, phase);
 	}
 }
 
@@ -834,6 +828,14 @@ ScissorRect calc_final_scissor(const HW::ScreenViewport& vp, const HW::ScanModeC
 }
 
 void hw_check(const CommandBuffer& buffer) {
+	static uint64_t s_back_checked_ctx_id = 0;
+	if (__builtin_expect(!graphics_debug_dump_enabled() && GpuPipeline::OnBack(), 1)) {
+		const uint64_t id = GpuPipeline::g_back_ctx_id;
+		if (id != 0 && id == s_back_checked_ctx_id) {
+			return;
+		}
+		s_back_checked_ctx_id = id;
+	}
 	const auto& hw      = buffer.GetRegisters();
 	const auto  rt_slot = render_target_first_bound_slot(buffer);
 	const auto& rt      = hw.GetRenderTarget(rt_slot);
